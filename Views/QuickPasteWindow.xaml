@@ -43,6 +43,10 @@
                 Cursor="SizeAll" MouseLeftButtonDown="OnHeaderMouseLeftButtonDown">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="DeleteSelectedButton" Content="&#x1F5D1;"
+                            ToolTip="{DynamicResource QuickPaste_DeleteSelectedTip}" Padding="5,2" Margin="0,0,4,0"
+                            Background="#2D2D30" Foreground="#F48771" BorderThickness="0" Cursor="Hand"
+                            FontSize="11" Click="OnDeleteSelectedClick"/>
                     <Button Content="&#x1F4CB;" ToolTip="Open SmartClipVault" Padding="5,2" Margin="0,0,4,0"
                             Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
                             FontSize="11" Click="OnOpenMainClick"/>
@@ -95,9 +99,13 @@
                         Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
                         Click="OnFilterTextClick"/>
                 <Button x:Name="FilterImagesButton" Content="{DynamicResource Filter_Images}"
-                        Padding="8,3" FontSize="{DynamicResource FontSize11}"
+                        Margin="0,0,4,0" Padding="8,3" FontSize="{DynamicResource FontSize11}"
                         Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
                         Click="OnFilterImagesClick"/>
+                <Button x:Name="FilterPinnedButton" Content="{DynamicResource Filter_Pinned}"
+                        Padding="8,3" FontSize="{DynamicResource FontSize11}"
+                        Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
+                        Click="OnFilterPinnedClick"/>
             </StackPanel>
         </Border>
         <TextBlock x:Name="EmptyText"
@@ -120,6 +128,7 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" MinWidth="24"/>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <Border Grid.Column="0" Width="20" Height="20" CornerRadius="10"
                                 Background="#37373D" VerticalAlignment="Top" Margin="0,2,8,0">
@@ -145,6 +154,18 @@
                             <TextBlock Grid.Row="1" Text="{Binding MetaInfo}" Foreground="#606060"
                                        FontSize="10" Margin="0,2,0,0"/>
                         </Grid>
+                        <Button Grid.Column="2" Content="&#x1F4CC;"
+                                Tag="{Binding Clip}"
+                                ToolTip="{Binding PinTooltip}"
+                                Background="{Binding PinButtonBackground}"
+                                Foreground="{Binding PinButtonForeground}"
+                                BorderThickness="0"
+                                Padding="5,2"
+                                Margin="6,0,0,0"
+                                VerticalAlignment="Top"
+                                Cursor="Hand"
+                                FontSize="11"
+                                Click="OnRowPinClick"/>
                     </Grid>
                 </DataTemplate>
             </ListBox.ItemTemplate>

@@ -152,4 +152,16 @@
     <sys:String x:Key="Tip_Settings_IncludeImages">Include captured PNG images in backup .zip archives</sys:String>
     <sys:String x:Key="Tip_Settings_AutoBackup">Automatically save a safety backup before restoring from an archive</sys:String>
     <sys:String x:Key="Tip_Settings_PinLock">Set a 4–8 digit PIN to lock SmartClipVault with Ctrl+L</sys:String>
+
+    <sys:String x:Key="Filter_Pinned">Pinned</sys:String>
+    <sys:String x:Key="QuickPaste_DeleteSelectedTip">Delete selected clip</sys:String>
+    <sys:String x:Key="QuickPaste_PinTip">Pin to board</sys:String>
+    <sys:String x:Key="QuickPaste_UnpinTip">Unpin from board</sys:String>
+    <sys:String x:Key="QuickPaste_PinnedBadge">Pinned</sys:String>
+    <sys:String x:Key="Settings_QuickPasteHotkey">Quick Paste hotkey (e.g. Ctrl+Shift+V):</sys:String>
+    <sys:String x:Key="Settings_MainWindowHotkey">Main window hotkey (e.g. Ctrl+Shift+M):</sys:String>
+    <sys:String x:Key="Settings_InvalidHotkey">Invalid hotkey format. Use modifiers + key, e.g. Ctrl+Shift+M.</sys:String>
+    <sys:String x:Key="Settings_DuplicateHotkey">Quick Paste hotkey and Main window hotkey must be different.</sys:String>
+    <sys:String x:Key="Settings_AutoDeleteSensitive">Auto-delete detected sensitive clips after 60s</sys:String>
+    <sys:String x:Key="Settings_ManageWinClipboard">Disable Windows Win+V while running (re-enable on exit)</sys:String>
 </ResourceDictionary>

@@ -281,6 +281,57 @@ public class DatabaseService
     public Task<List<ClipItem>> GetBoardClipsAsync(long boardId, CancellationToken cancellationToken = default)
         => Task.Run(() => GetBoardClips(boardId), cancellationToken);
 
+    public List<ClipItem> GetAllPinnedClips(int limit = 200)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(limit, 0);
+
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT Id, ContentType, TextContent, ImagePath, OcrText, IsSensitive, CreatedAt, PinBoardId, IsStarred, SourceApp
+                FROM clips
+                WHERE PinBoardId IS NOT NULL
+                ORDER BY CreatedAt DESC
+                LIMIT $limit;
+                """;
+            command.Parameters.AddWithValue("$limit", limit);
+            return ReadClips(command);
+        }
+    }
+
+    public Task<List<ClipItem>> GetAllPinnedClipsAsync(int limit = 200, CancellationToken cancellationToken = default)
+        => Task.Run(() => GetAllPinnedClips(limit), cancellationToken);
+
+    public long EnsureDefaultBoard(string defaultName = "Pinned")
+    {
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using (var select = connection.CreateCommand())
+            {
+                select.CommandText = "SELECT Id FROM boards ORDER BY CreatedAt DESC LIMIT 1;";
+                var existing = select.ExecuteScalar();
+                if (existing is long existingId)
+                    return existingId;
+                if (existing is not null && existing is not DBNull)
+                    return Convert.ToInt64(existing, CultureInfo.InvariantCulture);
+            }
+
+            using var insert = connection.CreateCommand();
+            insert.CommandText = """
+                INSERT INTO boards (Name, CreatedAt)
+                VALUES ($name, $createdAt);
+                SELECT last_insert_rowid();
+                """;
+            insert.Parameters.AddWithValue("$name", string.IsNullOrWhiteSpace(defaultName) ? "Pinned" : defaultName.Trim());
+            insert.Parameters.AddWithValue("$createdAt", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            var result = insert.ExecuteScalar();
+            return result is long id ? id : Convert.ToInt64(result, CultureInfo.InvariantCulture);
+        }
+    }
+
     private static string EscapeLikePattern(string value)
         => value
             .Replace(@"\", @"\\", StringComparison.Ordinal)

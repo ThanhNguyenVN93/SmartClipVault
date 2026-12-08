@@ -95,6 +95,7 @@ public partial class MainWindow : Window
     private bool _isLocked;
 
     internal bool IsLocked => _isLocked;
+    internal long? SelectedBoardId => (BoardListBox.SelectedItem as BoardItem)?.Id;
 
     private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
     {
@@ -125,6 +126,29 @@ public partial class MainWindow : Window
 
     public Task ReloadDataAsync()
         => LoadInitialDataAsync();
+
+    internal async Task SyncExternalDataChangeAsync(long? selectBoardId = null)
+    {
+        if (_db is null || _isClosed)
+            return;
+
+        try
+        {
+            var token = _lifetimeCts.Token;
+            var targetBoardId = selectBoardId ?? SelectedBoardId;
+            await LoadClipsInternalAsync(SearchBox.Text, token).ConfigureAwait(true);
+            await RefreshBoardsAsync(targetBoardId, token).ConfigureAwait(true);
+            if (BoardListBox.SelectedItem is BoardItem board)
+                await RefreshPinnedClipsAsync(board.Id).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"MainWindow external sync failed: {ex}");
+        }
+    }
 
     public void SetBackupRestoreEnabled(bool enabled)
     {
@@ -174,8 +198,15 @@ public partial class MainWindow : Window
             await RefreshBoardsAsync(selectBoardId: null, token).ConfigureAwait(true);
             if (!token.IsCancellationRequested)
             {
-                PinnedClipListBox.ItemsSource = null;
-                UpdatePinnedLabel();
+                if (BoardListBox.SelectedItem is null && BoardListBox.Items.Count > 0)
+                {
+                    BoardListBox.SelectedIndex = 0;
+                }
+                else
+                {
+                    PinnedClipListBox.ItemsSource = null;
+                    UpdatePinnedLabel();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -729,6 +760,7 @@ public partial class MainWindow : Window
         {
             await _db.PinClipToBoardAsync(row.Clip.Id, board.Id, _lifetimeCts.Token).ConfigureAwait(true);
             await RefreshPinnedClipsAsync(board.Id).ConfigureAwait(true);
+            (Application.Current as App)?.RefreshQuickPasteIfVisible();
         }
         catch (OperationCanceledException)
         {
@@ -1239,6 +1271,7 @@ public partial class MainWindow : Window
             await RefreshClipsAsync(SearchBox.Text, _lifetimeCts.Token).ConfigureAwait(true);
             if (BoardListBox.SelectedItem is BoardItem board)
                 await RefreshPinnedClipsAsync(board.Id).ConfigureAwait(true);
+            (Application.Current as App)?.RefreshQuickPasteIfVisible();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -1264,6 +1297,7 @@ public partial class MainWindow : Window
             await RefreshClipsAsync(SearchBox.Text, _lifetimeCts.Token).ConfigureAwait(true);
             if (BoardListBox.SelectedItem is BoardItem board)
                 await RefreshPinnedClipsAsync(board.Id).ConfigureAwait(true);
+            (Application.Current as App)?.RefreshQuickPasteIfVisible();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -1282,6 +1316,7 @@ public partial class MainWindow : Window
             await _db.UnpinClipAsync(row.Clip.Id, _lifetimeCts.Token).ConfigureAwait(true);
             if (BoardListBox.SelectedItem is BoardItem board)
                 await RefreshPinnedClipsAsync(board.Id).ConfigureAwait(true);
+            (Application.Current as App)?.RefreshQuickPasteIfVisible();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

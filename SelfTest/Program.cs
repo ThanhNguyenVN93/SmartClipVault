@@ -1080,6 +1080,69 @@ Add("DatabaseService_DeleteRecentUnpinnedClips_BoundsAndTryParse", () =>
     }
 });
 
+Add("DatabaseService_EnsureDefaultBoardAndGetAllPinnedClips", () =>
+{
+    var tmp = MakeTempDir();
+    try
+    {
+        var dbPath = Path.Combine(tmp, "pinned.db");
+        var imgDir = Path.Combine(tmp, "images");
+        var db = new DatabaseService(dbPath, imgDir);
+        db.Initialize();
+
+        var defaultBoardId = db.EnsureDefaultBoard("Pinned");
+        Assert(defaultBoardId > 0, "EnsureDefaultBoard creates a board when none exists");
+        var sameBoardId = db.EnsureDefaultBoard("Other");
+        AssertEqual(defaultBoardId, sameBoardId, "EnsureDefaultBoard reuses existing board");
+
+        var c1 = db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "clip1", CreatedAt = DateTime.UtcNow.AddMinutes(-2) });
+        var c2 = db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "clip2", CreatedAt = DateTime.UtcNow.AddMinutes(-1) });
+        db.PinClipToBoard(c1, defaultBoardId);
+
+        var pinned = db.GetAllPinnedClips();
+        AssertEqual(1, pinned.Count, "GetAllPinnedClips returns only pinned clips");
+        AssertEqual(c1, pinned[0].Id, "pinned clip id matches");
+
+        db.UnpinClip(c1);
+        AssertEqual(0, db.GetAllPinnedClips().Count, "UnpinClip removes clip from GetAllPinnedClips");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+Add("SettingsService_MainWindowHotkeyAndSensitiveRetentionDefaults", () =>
+{
+    var tmp = MakeTempDir();
+    try
+    {
+        var path = Path.Combine(tmp, "settings.json");
+        var svc = new SettingsService(path);
+        var loaded = svc.Load();
+        AssertEqual("Ctrl+Shift+V", loaded.QuickPasteHotkey, "default QuickPasteHotkey");
+        AssertEqual("Ctrl+Shift+M", loaded.MainWindowHotkey, "default MainWindowHotkey");
+        AssertEqual(false, loaded.AutoDeleteSensitiveClips, "AutoDeleteSensitiveClips defaults to false");
+        AssertEqual(true, loaded.ManageWindowsClipboardHistory, "ManageWindowsClipboardHistory defaults to true");
+
+        loaded.MainWindowHotkey = "Ctrl+Alt+V";
+        loaded.AutoDeleteSensitiveClips = true;
+        loaded.ManageWindowsClipboardHistory = false;
+        svc.Save(loaded);
+
+        var reloaded = new SettingsService(path).Load();
+        AssertEqual("Ctrl+Alt+V", reloaded.MainWindowHotkey, "MainWindowHotkey persists");
+        AssertEqual(true, reloaded.AutoDeleteSensitiveClips, "AutoDeleteSensitiveClips persists");
+        AssertEqual(false, reloaded.ManageWindowsClipboardHistory, "ManageWindowsClipboardHistory persists");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
 // ─── BackupService (symlinks, reserved names, ImagePath remap, atomic rollback)
 
 Add("BackupService_RejectsUnixSymlinkAndWindowsReservedNames", () =>
@@ -1338,6 +1401,100 @@ static uint ComputeCrc32(ReadOnlySpan<byte> data)
     }
     return ~crc;
 }
+
+// ─── SettingsService AutoStart Fallback ────────────────────────────────────────
+
+Add("SettingsService_ApplyAutoStartCore_WhenEnabled_ConfiguresBothPrimaryAndFallback", () =>
+{
+    var calls = new List<(string Target, bool Enable)>();
+    var ok = SettingsService.ApplyAutoStartCore(
+        true,
+        @"C:\App\SmartClipVault.exe",
+        (en, _) => { calls.Add(("reg", en)); return true; },
+        (en, _) => { calls.Add(("lnk", en)); return true; });
+
+    Assert(ok, "expected ApplyAutoStartCore to succeed");
+    AssertEqual(2, calls.Count, "call count");
+    AssertEqual(("reg", true), calls[0], "registry enable");
+    AssertEqual(("lnk", true), calls[1], "shortcut fallback enable");
+});
+
+Add("SettingsService_ApplyAutoStartCore_WhenRegistryFails_FallsBackToShortcut", () =>
+{
+    var calls = new List<(string Target, bool Enable)>();
+    var ok = SettingsService.ApplyAutoStartCore(
+        true,
+        @"C:\App\SmartClipVault.exe",
+        (en, _) => { calls.Add(("reg", en)); return false; },
+        (en, _) => { calls.Add(("lnk", en)); return true; });
+
+    Assert(ok, "expected fallback shortcut to succeed");
+    AssertEqual(2, calls.Count, "call count");
+    AssertEqual(("reg", true), calls[0], "registry attempt");
+    AssertEqual(("lnk", true), calls[1], "shortcut fallback");
+});
+
+Add("SettingsService_ApplyAutoStartCore_WhenShortcutFails_RegistryStillSucceeds", () =>
+{
+    var calls = new List<(string Target, bool Enable)>();
+    var ok = SettingsService.ApplyAutoStartCore(
+        true,
+        @"C:\App\SmartClipVault.exe",
+        (en, _) => { calls.Add(("reg", en)); return true; },
+        (en, _) => { calls.Add(("lnk", en)); return false; });
+
+    Assert(ok, "expected primary registry to still succeed");
+    AssertEqual(2, calls.Count, "call count");
+    AssertEqual(("reg", true), calls[0], "registry enable");
+    AssertEqual(("lnk", true), calls[1], "shortcut attempt");
+});
+
+Add("SettingsService_ApplyAutoStartCore_WhenBothFail_ReturnsFalse", () =>
+{
+    var ok = SettingsService.ApplyAutoStartCore(
+        true,
+        @"C:\App\SmartClipVault.exe",
+        (_, _) => false,
+        (_, _) => false);
+
+    Assert(!ok, "expected failure when both primary and fallback fail");
+});
+
+Add("SettingsService_ApplyAutoStartCore_WhenDisabled_ClearsBoth", () =>
+{
+    var calls = new List<(string Target, bool Enable)>();
+    var ok = SettingsService.ApplyAutoStartCore(
+        false,
+        @"C:\App\SmartClipVault.exe",
+        (en, _) => { calls.Add(("reg", en)); return true; },
+        (en, _) => { calls.Add(("lnk", en)); return true; });
+
+    Assert(ok, "expected disable to succeed");
+    AssertEqual(2, calls.Count, "call count");
+    AssertEqual(("reg", false), calls[0], "registry disable");
+    AssertEqual(("lnk", false), calls[1], "shortcut disable");
+});
+
+Add("SettingsService_TryUpdateStartupShortcutAt_CreatesAndDeletesLnkFile", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), $"scv_startup_{Guid.NewGuid():N}");
+    try
+    {
+        var fakeExe = Environment.ProcessPath ?? @"C:\Windows\System32\notepad.exe";
+        Assert(SettingsService.TryUpdateStartupShortcutAt(dir, true, fakeExe), "create shortcut");
+        var lnkPath = Path.Combine(dir, "SmartClipVault.lnk");
+        Assert(File.Exists(lnkPath), "shortcut file should exist");
+        Assert(new FileInfo(lnkPath).Length > 0, "shortcut file should be non-empty");
+
+        Assert(SettingsService.TryUpdateStartupShortcutAt(dir, false, fakeExe), "delete shortcut");
+        Assert(!File.Exists(lnkPath), "shortcut file should be deleted");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
 
 // ─── Runner ────────────────────────────────────────────────────────────────────
 

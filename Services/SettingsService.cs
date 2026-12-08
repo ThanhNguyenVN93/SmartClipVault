@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -14,6 +15,8 @@ namespace SmartClipVault.Services;
 public sealed class SettingsService
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string StartupApprovedRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    private const string StartupApprovedFolderKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
     private const string AppRunValueName = "SmartClipVault";
     private const string DpapiPrefix = "dpapi:";
     private const string LockedPinFallbackSentinel = "__PIN_LOCKED_UNREADABLE__";
@@ -334,33 +337,154 @@ public sealed class SettingsService
 
     public static void ApplyAutoStart(bool enable)
     {
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath) ||
+            string.Equals(Path.GetFileName(exePath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        ApplyAutoStartCore(enable, exePath, TryUpdateRunRegistry, TryUpdateStartupShortcut);
+    }
+
+    internal static bool ApplyAutoStartCore(
+        bool enable,
+        string? exePath,
+        Func<bool, string?, bool> registryUpdater,
+        Func<bool, string?, bool> startupShortcutUpdater)
+    {
+        if (enable)
+        {
+            // Register both Registry Run (primary) and Startup folder shortcut (fallback)
+            // so Windows logon still launches the app if either mechanism is skipped or delayed.
+            // App.OnStartup enforces a single-instance Mutex to prevent duplicate instances.
+            var regOk = registryUpdater(true, exePath);
+            var shortcutOk = startupShortcutUpdater(true, exePath);
+            return regOk || shortcutOk;
+        }
+
+        var regCleared = registryUpdater(false, exePath);
+        var shortcutCleared = startupShortcutUpdater(false, exePath);
+        return regCleared && shortcutCleared;
+    }
+
+    private static bool TryUpdateRunRegistry(bool enable, string? exePath)
+    {
         try
         {
-            var exePath = Environment.ProcessPath;
-            if (!string.IsNullOrWhiteSpace(exePath) &&
-                string.Equals(Path.GetFileName(exePath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
             if (enable)
             {
+                if (string.IsNullOrWhiteSpace(exePath))
+                    return false;
+
                 using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
                 if (key is null)
-                    return;
+                    return false;
 
-                if (!string.IsNullOrWhiteSpace(exePath))
-                    key.SetValue(AppRunValueName, $"\"{exePath}\"", RegistryValueKind.String);
+                key.SetValue(AppRunValueName, $"\"{exePath}\"", RegistryValueKind.String);
+                EnsureStartupApprovedEnabled(StartupApprovedRunKeyPath, AppRunValueName);
+                return true;
             }
             else
             {
                 using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
                 key?.DeleteValue(AppRunValueName, throwOnMissingValue: false);
+                return true;
             }
         }
         catch (Exception ex)
         {
             Trace.TraceWarning($"Failed to update Windows auto-start registry key: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool TryUpdateStartupShortcut(bool enable, string? exePath)
+    {
+        var startupDir = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+        var ok = TryUpdateStartupShortcutAt(startupDir, enable, exePath);
+        if (ok && enable)
+            EnsureStartupApprovedEnabled(StartupApprovedFolderKeyPath, $"{AppRunValueName}.lnk");
+        return ok;
+    }
+
+    private static void EnsureStartupApprovedEnabled(string approvedKeyPath, string valueName)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(approvedKeyPath, writable: true);
+            if (key?.GetValue(valueName) is byte[] raw && (raw.Length < 1 || raw[0] != 0x02))
+            {
+                var enabled = new byte[12];
+                enabled[0] = 0x02;
+                key.SetValue(valueName, enabled, RegistryValueKind.Binary);
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"Failed to normalize StartupApproved state for {valueName}: {ex.Message}");
+        }
+    }
+
+    internal static bool TryUpdateStartupShortcutAt(string startupDirectory, bool enable, string? exePath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(startupDirectory))
+                return false;
+
+            var shortcutPath = Path.Combine(startupDirectory, $"{AppRunValueName}.lnk");
+
+            if (!enable)
+            {
+                if (File.Exists(shortcutPath))
+                    File.Delete(shortcutPath);
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(exePath))
+                return false;
+
+            Directory.CreateDirectory(startupDirectory);
+
+            var shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType is null)
+                return false;
+
+            var shell = Activator.CreateInstance(shellType);
+            if (shell is null)
+                return false;
+
+            try
+            {
+                dynamic wshShell = shell;
+                dynamic shortcut = wshShell.CreateShortcut(shortcutPath);
+                try
+                {
+                    shortcut.TargetPath = exePath;
+                    shortcut.WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty;
+                    shortcut.IconLocation = $"{exePath},0";
+                    shortcut.Description = "SmartClipVault";
+                    shortcut.Save();
+                }
+                finally
+                {
+                    if (Marshal.IsComObject(shortcut))
+                        Marshal.ReleaseComObject(shortcut);
+                }
+            }
+            finally
+            {
+                if (Marshal.IsComObject(shell))
+                    Marshal.ReleaseComObject(shell);
+            }
+
+            return File.Exists(shortcutPath);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"Failed to update Windows Startup folder shortcut: {ex.Message}");
+            return false;
         }
     }
 
@@ -387,6 +511,7 @@ public sealed class SettingsService
         s.Language = string.IsNullOrWhiteSpace(s.Language) ? "en" : s.Language.Trim();
         s.Theme = string.IsNullOrWhiteSpace(s.Theme) ? "Dark" : s.Theme.Trim();
         s.QuickPasteHotkey = string.IsNullOrWhiteSpace(s.QuickPasteHotkey) ? "Ctrl+Shift+V" : s.QuickPasteHotkey.Trim();
+        s.MainWindowHotkey = string.IsNullOrWhiteSpace(s.MainWindowHotkey) ? "Ctrl+Shift+M" : s.MainWindowHotkey.Trim();
 
         if (string.IsNullOrWhiteSpace(s.PinHash))
             s.PinHash = null;
@@ -438,6 +563,9 @@ public sealed class SettingsService
         PinHash = s.PinHash,
         PinSalt = s.PinSalt,
         QuickPasteHotkey = s.QuickPasteHotkey,
+        MainWindowHotkey = s.MainWindowHotkey,
+        AutoDeleteSensitiveClips = s.AutoDeleteSensitiveClips,
+        ManageWindowsClipboardHistory = s.ManageWindowsClipboardHistory,
     };
 
     private const int PinPbkdf2Iterations = 600_000;

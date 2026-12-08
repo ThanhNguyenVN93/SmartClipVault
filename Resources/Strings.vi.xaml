@@ -152,4 +152,16 @@
     <sys:String x:Key="Tip_Settings_IncludeImages">Đưa các file ảnh PNG vào file sao lưu .zip</sys:String>
     <sys:String x:Key="Tip_Settings_AutoBackup">Tự động tạo bản sao lưu an toàn trước khi khôi phục</sys:String>
     <sys:String x:Key="Tip_Settings_PinLock">Đặt mã PIN 4–8 chữ số để khóa SmartClipVault bằng Ctrl+L</sys:String>
+
+    <sys:String x:Key="Filter_Pinned">Đã ghim</sys:String>
+    <sys:String x:Key="QuickPaste_DeleteSelectedTip">Xóa mục đang chọn</sys:String>
+    <sys:String x:Key="QuickPaste_PinTip">Ghim vào bảng</sys:String>
+    <sys:String x:Key="QuickPaste_UnpinTip">Bỏ ghim khỏi bảng</sys:String>
+    <sys:String x:Key="QuickPaste_PinnedBadge">Đã ghim</sys:String>
+    <sys:String x:Key="Settings_QuickPasteHotkey">Phím tắt Dán nhanh (vd: Ctrl+Shift+V):</sys:String>
+    <sys:String x:Key="Settings_MainWindowHotkey">Phím tắt mở cửa sổ chính (vd: Ctrl+Shift+M):</sys:String>
+    <sys:String x:Key="Settings_InvalidHotkey">Định dạng phím tắt không hợp lệ. Dùng phím bổ trợ + phím, vd: Ctrl+Shift+M.</sys:String>
+    <sys:String x:Key="Settings_DuplicateHotkey">Phím tắt Dán nhanh và phím tắt mở cửa sổ chính phải khác nhau.</sys:String>
+    <sys:String x:Key="Settings_AutoDeleteSensitive">Tự xóa clip nhạy cảm sau 60 giây</sys:String>
+    <sys:String x:Key="Settings_ManageWinClipboard">Tắt Win+V của Windows khi chạy (bật lại khi thoát hoàn toàn)</sys:String>
 </ResourceDictionary>

@@ -194,6 +194,14 @@
                               ToolTip="{DynamicResource Tip_Settings_StartHidden}" Style="{StaticResource DarkCheck}"/>
                     <CheckBox x:Name="DoubleClickTrayCheck" Content="{DynamicResource Settings_DoubleClickTray}"
                               ToolTip="{DynamicResource Tip_Settings_DoubleClickTray}" Style="{StaticResource DarkCheck}"/>
+                    <CheckBox x:Name="ManageWinClipboardCheck" Content="{DynamicResource Settings_ManageWinClipboard}"
+                              Style="{StaticResource DarkCheck}"/>
+
+                    <TextBlock Text="{DynamicResource Settings_QuickPasteHotkey}" Style="{StaticResource DarkLabel}" Margin="0,8,0,2"/>
+                    <TextBox x:Name="QuickPasteHotkeyBox" Style="{StaticResource DarkTextBox}" Width="180" HorizontalAlignment="Left"/>
+
+                    <TextBlock Text="{DynamicResource Settings_MainWindowHotkey}" Style="{StaticResource DarkLabel}" Margin="0,8,0,2"/>
+                    <TextBox x:Name="MainWindowHotkeyBox" Style="{StaticResource DarkTextBox}" Width="180" HorizontalAlignment="Left"/>
 
                     <TextBlock Text="{DynamicResource Settings_FontScale}" Style="{StaticResource DarkLabel}" Margin="0,10,0,4"/>
                     <ComboBox x:Name="FontScaleCombo" Style="{StaticResource DarkCombo}" Width="110" HorizontalAlignment="Left">
@@ -249,6 +257,9 @@
                     <TextBlock Text="{DynamicResource Settings_AutoClearDays}" Style="{StaticResource DarkLabel}"/>
                     <TextBox x:Name="AutoClearDaysBox" Style="{StaticResource DarkTextBox}"
                              ToolTip="{DynamicResource Tip_Settings_AutoClearDays}" Width="80" HorizontalAlignment="Left"/>
+
+                    <CheckBox x:Name="AutoDeleteSensitiveCheck" Content="{DynamicResource Settings_AutoDeleteSensitive}"
+                              Style="{StaticResource DarkCheck}" Margin="0,8,0,0"/>
 
                     <TextBlock Text="Auto-lock after inactivity" Style="{StaticResource DarkLabel}" Margin="0,8,0,4"/>
                     <ComboBox x:Name="AutoLockCombo" Style="{StaticResource DarkCombo}" Width="130" HorizontalAlignment="Left">

@@ -25,4 +25,7 @@ public sealed class AppSettings
     public string? PinHash { get; set; }
     public string? PinSalt { get; set; }
     public string QuickPasteHotkey { get; set; } = "Ctrl+Shift+V";
+    public string MainWindowHotkey { get; set; } = "Ctrl+Shift+M";
+    public bool AutoDeleteSensitiveClips { get; set; }
+    public bool ManageWindowsClipboardHistory { get; set; } = true;
 }

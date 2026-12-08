@@ -56,9 +56,19 @@ public partial class QuickPasteWindow : Window
         ImageSource? Thumbnail,
         Visibility ImageVisibility,
         Visibility TextVisibility,
-        string MetaInfo);
+        string MetaInfo,
+        Brush PinButtonBackground,
+        Brush PinButtonForeground,
+        string PinTooltip);
 
-    private enum QuickFilter { All, Text, Image }
+    private enum QuickFilter { All, Text, Image, Pinned }
+
+    private static readonly Brush ActiveFilterBrush = CreateFrozenBrush(0x26, 0x4F, 0x78);
+    private static readonly Brush InactiveFilterBrush = CreateFrozenBrush(0x2D, 0x2D, 0x30);
+    private static readonly Brush PinnedButtonBg = CreateFrozenBrush(0x26, 0x4F, 0x78);
+    private static readonly Brush UnpinnedButtonBg = Brushes.Transparent;
+    private static readonly Brush PinnedButtonFg = CreateFrozenBrush(0x9C, 0xDC, 0xFE);
+    private static readonly Brush UnpinnedButtonFg = CreateFrozenBrush(0x80, 0x80, 0x80);
 
     private const int PreviewTargetPixelSize = 360;
     private const int MaxPreviewDecodedDimension = 720;
@@ -73,7 +83,15 @@ public partial class QuickPasteWindow : Window
     private bool _hasCursorPos;
     private bool _isOpening;
     private bool _isPasting;
+    private bool _isDialogOpen;
     private bool _allowClose;
+
+    private static Brush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
 
     public QuickPasteWindow()
     {
@@ -133,13 +151,93 @@ public partial class QuickPasteWindow : Window
 
     private void OnOpenSettingsClick(object sender, RoutedEventArgs e)
     {
-        Hide();
-        (Application.Current as App)?.ShowSettingsWindow();
+        if (_isDialogOpen)
+            return;
+
+        _isDialogOpen = true;
+        try
+        {
+            (Application.Current as App)?.ShowSettingsWindow(this);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+
+        if (IsVisible)
+        {
+            Activate();
+            SearchBox.Focus();
+            (Application.Current as App)?.RefreshQuickPasteIfVisible();
+        }
+    }
+
+    private async void OnDeleteSelectedClick(object sender, RoutedEventArgs e)
+    {
+        if (_isDialogOpen || Application.Current is not App app)
+            return;
+
+        var selectedRow = ClipList.SelectedItem as ClipRow;
+        if (selectedRow is null && ClipList.Items.Count > 0)
+            selectedRow = ClipList.Items[0] as ClipRow;
+        if (selectedRow is null)
+            return;
+
+        var confirmMsg = TryFindResource("Dlg_ConfirmDelete") as string ?? "Delete this clip permanently?";
+        MessageBoxResult confirm;
+        _isDialogOpen = true;
+        try
+        {
+            confirm = MessageBox.Show(this, confirmMsg, "SmartClipVault", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+
+        if (IsVisible)
+        {
+            Activate();
+            SearchBox.Focus();
+        }
+
+        if (confirm != MessageBoxResult.Yes)
+            return;
+
+        try
+        {
+            var clipId = selectedRow.Clip.Id;
+            await app.DeleteClipFromQuickPasteAsync(clipId).ConfigureAwait(true);
+            _allClips.RemoveAll(c => c.Id == clipId);
+            ApplyFilter();
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"QuickPaste delete failed: {ex}");
+        }
+    }
+
+    private async void OnRowPinClick(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not Button { Tag: ClipItem clip } || Application.Current is not App app)
+            return;
+
+        try
+        {
+            await app.TogglePinClipFromQuickPasteAsync(clip).ConfigureAwait(true);
+            ApplyFilter();
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"QuickPaste pin toggle failed: {ex}");
+        }
     }
 
     public void BeginLoading()
     {
         _clips = [];
+        _activeFilter = QuickFilter.All;
         _searchText = string.Empty;
         SearchBox.Text = string.Empty;
         ClipList.ItemsSource = null;
@@ -173,6 +271,12 @@ public partial class QuickPasteWindow : Window
         ApplyFilter();
     }
 
+    private void OnFilterPinnedClick(object sender, RoutedEventArgs e)
+    {
+        _activeFilter = QuickFilter.Pinned;
+        ApplyFilter();
+    }
+
     private void OnSearchBoxTextChanged(object sender, TextChangedEventArgs e)
     {
         _searchText = SearchBox.Text;
@@ -192,16 +296,16 @@ public partial class QuickPasteWindow : Window
 
     private void ApplyFilter()
     {
-        var activeBrush = new SolidColorBrush(Color.FromRgb(0x26, 0x4F, 0x78));
-        var inactiveBrush = new SolidColorBrush(Color.FromRgb(0x2D, 0x2D, 0x30));
-        FilterAllButton.Background = _activeFilter == QuickFilter.All ? activeBrush : inactiveBrush;
-        FilterTextButton.Background = _activeFilter == QuickFilter.Text ? activeBrush : inactiveBrush;
-        FilterImagesButton.Background = _activeFilter == QuickFilter.Image ? activeBrush : inactiveBrush;
+        FilterAllButton.Background = _activeFilter == QuickFilter.All ? ActiveFilterBrush : InactiveFilterBrush;
+        FilterTextButton.Background = _activeFilter == QuickFilter.Text ? ActiveFilterBrush : InactiveFilterBrush;
+        FilterImagesButton.Background = _activeFilter == QuickFilter.Image ? ActiveFilterBrush : InactiveFilterBrush;
+        FilterPinnedButton.Background = _activeFilter == QuickFilter.Pinned ? ActiveFilterBrush : InactiveFilterBrush;
 
         IEnumerable<ClipItem> source = _activeFilter switch
         {
             QuickFilter.Text => _allClips.Where(c => c.ContentType == ClipContentType.Text),
             QuickFilter.Image => _allClips.Where(c => c.ContentType == ClipContentType.Image),
+            QuickFilter.Pinned => _allClips.Where(c => c.PinBoardId.HasValue),
             _ => _allClips
         };
 
@@ -214,6 +318,10 @@ public partial class QuickPasteWindow : Window
         }
 
         _clips = [.. source];
+
+        var pinTip = TryFindResource("QuickPaste_PinTip") as string ?? "Pin to board";
+        var unpinTip = TryFindResource("QuickPaste_UnpinTip") as string ?? "Unpin from board";
+        var pinnedLabel = TryFindResource("QuickPaste_PinnedBadge") as string ?? "Pinned";
 
         var rows = new List<ClipRow>();
         var count = Math.Min(_clips.Count, 9);
@@ -230,7 +338,10 @@ public partial class QuickPasteWindow : Window
             }
 
             var timestamp = FormatRelativeTimestamp(clip.CreatedAt);
+            var isPinned = clip.PinBoardId.HasValue;
             var metaInfo = dims is not null ? $"{dims}  {timestamp}" : timestamp;
+            if (isPinned)
+                metaInfo = $"{metaInfo}  ·  {pinnedLabel}";
 
             var hasImage = thumb is not null;
             rows.Add(new ClipRow(
@@ -240,7 +351,10 @@ public partial class QuickPasteWindow : Window
                 thumb,
                 hasImage ? Visibility.Visible : Visibility.Collapsed,
                 hasImage ? Visibility.Collapsed : Visibility.Visible,
-                metaInfo));
+                metaInfo,
+                isPinned ? PinnedButtonBg : UnpinnedButtonBg,
+                isPinned ? PinnedButtonFg : UnpinnedButtonFg,
+                isPinned ? unpinTip : pinTip));
         }
 
         ClipList.ItemsSource = rows;
@@ -300,7 +414,7 @@ public partial class QuickPasteWindow : Window
     protected override void OnDeactivated(EventArgs e)
     {
         base.OnDeactivated(e);
-        if (_isOpening || _isPasting || _allowClose || !IsVisible)
+        if (_isOpening || _isPasting || _isDialogOpen || _allowClose || !IsVisible)
             return;
 
         Hide();

@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using Hardcodet.Wpf.TaskbarNotification;
+using Microsoft.Win32;
 using SmartClipVault.Data;
 using SmartClipVault.Models;
 using SmartClipVault.Services;
@@ -20,6 +21,10 @@ public partial class App : Application
 {
     private readonly record struct ClipQueueWork(ClipItem Item, bool IsStarOnly);
 
+    private const string SingleInstanceMutexName = @"Local\SmartClipVault_SingleInstance";
+
+    private Mutex? _singleInstanceMutex;
+    private bool _ownsSingleInstanceMutex;
     private TaskbarIcon? _trayIcon;
     private MenuItem? _showMenuItem;
     private MenuItem? _settingsMenuItem;
@@ -41,6 +46,9 @@ public partial class App : Application
     private int _sensitiveCleanupRunning;
     private int _cleanedUp;
     private GlobalHotkeyService? _hotkeyService;
+    private GlobalHotkeyService? _mainWindowHotkeyService;
+    private string _registeredQuickPasteHotkey = string.Empty;
+    private string _registeredMainWindowHotkey = string.Empty;
     private QuickPasteWindow? _quickPasteWindow;
     private CancellationTokenSource? _quickPasteLoadCts;
     private BackupService? _backupService;
@@ -59,6 +67,12 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        if (!TryAcquireSingleInstanceMutex())
+        {
+            Shutdown();
+            return;
+        }
+
         try
         {
             UpdateService.CleanupOldUpdateFiles();
@@ -66,6 +80,8 @@ public partial class App : Application
 
             _settingsService = new SettingsService();
             var loadedSettings = _settingsService.Load();
+            if (loadedSettings.AutoStartWithWindows)
+                SettingsService.ApplyAutoStart(true);
             ApplyFontScale(loadedSettings.UiFontScale);
             _settingsService.SettingsChanged += OnSettingsChanged;
 
@@ -114,6 +130,9 @@ public partial class App : Application
 
             InitializeTrayIcon();
             InitializeHotkey();
+
+            if (loadedSettings.ManageWindowsClipboardHistory)
+                SetWindowsClipboardHistoryEnabled(false);
 
             if (loadedSettings.AutoClearDays > 0)
                 _ = DeleteExpiredUnpinnedClipsSafelyAsync(loadedSettings.AutoClearDays, _shutdownCts.Token);
@@ -573,6 +592,9 @@ public partial class App : Application
         if (Dispatcher.CheckAccess())
         {
             ApplyFontScale(settings.UiFontScale);
+            ApplyHotkeysFromSettings(settings);
+            if (settings.ManageWindowsClipboardHistory)
+                SetWindowsClipboardHistoryEnabled(false);
             return;
         }
 
@@ -581,7 +603,12 @@ public partial class App : Application
             Dispatcher.BeginInvoke(() =>
             {
                 if (Volatile.Read(ref _cleanedUp) == 0)
+                {
                     ApplyFontScale(settings.UiFontScale);
+                    ApplyHotkeysFromSettings(settings);
+                    if (settings.ManageWindowsClipboardHistory)
+                        SetWindowsClipboardHistoryEnabled(false);
+                }
             });
         }
     }
@@ -623,12 +650,55 @@ public partial class App : Application
 
     private void InitializeHotkey()
     {
+        var settings = _settingsService?.Current;
         _hotkeyService = new GlobalHotkeyService();
         _hotkeyService.HotkeyPressed += OnHotkeyPressed;
-        if (!_hotkeyService.Register())
+
+        _mainWindowHotkeyService = new GlobalHotkeyService();
+        _mainWindowHotkeyService.HotkeyPressed += OnMainWindowHotkeyPressed;
+
+        ApplyHotkeysFromSettings(settings);
+    }
+
+    private void ApplyHotkeysFromSettings(AppSettings? settings)
+    {
+        if (Volatile.Read(ref _cleanedUp) != 0)
+            return;
+
+        var quickPasteHotkey = string.IsNullOrWhiteSpace(settings?.QuickPasteHotkey)
+            ? "Ctrl+Shift+V"
+            : settings.QuickPasteHotkey.Trim();
+        if (_hotkeyService is not null &&
+            (!_hotkeyService.IsRegistered || !string.Equals(_registeredQuickPasteHotkey, quickPasteHotkey, StringComparison.OrdinalIgnoreCase)))
         {
-            Trace.TraceWarning("Global hotkey Ctrl+Shift+V could not be registered (may be in use by another app).");
+            if (_hotkeyService.Register(owner: null, hotkey: quickPasteHotkey))
+                _registeredQuickPasteHotkey = quickPasteHotkey;
+            else
+                Trace.TraceWarning($"Global hotkey {quickPasteHotkey} could not be registered (may be in use by another app).");
         }
+
+        var mainWindowHotkey = string.IsNullOrWhiteSpace(settings?.MainWindowHotkey)
+            ? "Ctrl+Shift+M"
+            : settings.MainWindowHotkey.Trim();
+        if (_mainWindowHotkeyService is not null &&
+            (!_mainWindowHotkeyService.IsRegistered || !string.Equals(_registeredMainWindowHotkey, mainWindowHotkey, StringComparison.OrdinalIgnoreCase)))
+        {
+            if (_mainWindowHotkeyService.Register(owner: null, hotkey: mainWindowHotkey))
+                _registeredMainWindowHotkey = mainWindowHotkey;
+            else
+                Trace.TraceWarning($"Global hotkey {mainWindowHotkey} could not be registered (may be in use by another app).");
+        }
+    }
+
+    private void OnMainWindowHotkeyPressed(object? sender, EventArgs e)
+    {
+        if (Volatile.Read(ref _cleanedUp) != 0)
+            return;
+
+        if (MainWindow is SmartClipVault.MainWindow { IsVisible: true } win && win.WindowState != WindowState.Minimized)
+            win.Hide();
+        else
+            ShowMainWindow();
     }
 
     private void OnHotkeyPressed(object? sender, EventArgs e)
@@ -659,12 +729,28 @@ public partial class App : Application
 
         try
         {
-            var clips = await _databaseService.GetRecentClipsAsync(null, 9, cts.Token).ConfigureAwait(true);
+            var recentTask = _databaseService.GetRecentClipsAsync(null, 100, cts.Token);
+            var pinnedTask = _databaseService.GetAllPinnedClipsAsync(200, cts.Token);
+            await Task.WhenAll(recentTask, pinnedTask).ConfigureAwait(true);
+
             if (cts.Token.IsCancellationRequested || Volatile.Read(ref _cleanedUp) != 0)
                 return;
 
+            var seenIds = new HashSet<long>();
+            var combined = new List<ClipItem>();
+            foreach (var clip in await recentTask.ConfigureAwait(true))
+            {
+                if (seenIds.Add(clip.Id))
+                    combined.Add(clip);
+            }
+            foreach (var clip in await pinnedTask.ConfigureAwait(true))
+            {
+                if (seenIds.Add(clip.Id))
+                    combined.Add(clip);
+            }
+
             if (_quickPasteWindow is { IsVisible: true } popup)
-                popup.LoadClips(clips);
+                popup.LoadClips(combined);
         }
         catch (OperationCanceledException)
         {
@@ -673,6 +759,51 @@ public partial class App : Application
         {
             Trace.TraceError($"Failed to load quick paste clips: {ex}");
         }
+    }
+
+    internal void RefreshQuickPasteIfVisible()
+    {
+        if (Volatile.Read(ref _cleanedUp) == 0 && _quickPasteWindow is { IsVisible: true })
+            _ = LoadQuickPasteClipsAsync();
+    }
+
+    internal async Task<long?> TogglePinClipFromQuickPasteAsync(ClipItem clip, CancellationToken ct = default)
+    {
+        if (Volatile.Read(ref _cleanedUp) != 0 || _databaseService is null)
+            return clip.PinBoardId;
+
+        if (clip.PinBoardId.HasValue)
+        {
+            await _databaseService.UnpinClipAsync(clip.Id, ct).ConfigureAwait(true);
+            clip.PinBoardId = null;
+            await NotifyMainWindowDataChangedAsync().ConfigureAwait(true);
+            return null;
+        }
+
+        long? boardId = MainWindow is SmartClipVault.MainWindow mw && mw.IsLoaded
+            ? mw.SelectedBoardId
+            : null;
+        boardId ??= _databaseService.EnsureDefaultBoard();
+
+        await _databaseService.PinClipToBoardAsync(clip.Id, boardId, ct).ConfigureAwait(true);
+        clip.PinBoardId = boardId;
+        await NotifyMainWindowDataChangedAsync(boardId).ConfigureAwait(true);
+        return boardId;
+    }
+
+    internal async Task DeleteClipFromQuickPasteAsync(long clipId, CancellationToken ct = default)
+    {
+        if (Volatile.Read(ref _cleanedUp) != 0 || _databaseService is null || clipId <= 0)
+            return;
+
+        await _databaseService.DeleteClipAsync(clipId, ct).ConfigureAwait(true);
+        await NotifyMainWindowDataChangedAsync().ConfigureAwait(true);
+    }
+
+    private async Task NotifyMainWindowDataChangedAsync(long? selectBoardId = null)
+    {
+        if (Volatile.Read(ref _cleanedUp) == 0 && MainWindow is SmartClipVault.MainWindow mw && mw.IsLoaded)
+            await mw.SyncExternalDataChangeAsync(selectBoardId).ConfigureAwait(true);
     }
 
     private void OnQuickPasteWindowClosed(object? sender, EventArgs e)
@@ -738,7 +869,7 @@ public partial class App : Application
 
         try
         {
-            if (Volatile.Read(ref _cleanedUp) == 0)
+            if (Volatile.Read(ref _cleanedUp) == 0 && (_settingsService?.Current.AutoDeleteSensitiveClips ?? false))
             {
                 _databaseService?.DeleteExpiredSensitiveClips(TimeSpan.FromSeconds(60));
             }
@@ -753,10 +884,26 @@ public partial class App : Application
         }
     }
 
+    private static void SetWindowsClipboardHistoryEnabled(bool enabled)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Clipboard");
+            key?.SetValue("EnableClipboardHistory", enabled ? 1 : 0, RegistryValueKind.DWord);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"Failed to update Windows Clipboard History state ({enabled}): {ex.Message}");
+        }
+    }
+
     private void CleanupResources()
     {
         if (Interlocked.Exchange(ref _cleanedUp, 1) != 0)
             return;
+
+        if (_settingsService?.Current.ManageWindowsClipboardHistory == true)
+            SetWindowsClipboardHistoryEnabled(true);
 
         try { _shutdownCts.Cancel(); } catch (ObjectDisposedException) { }
         _localizationService.LanguageChanged -= OnLanguageChanged;
@@ -778,6 +925,13 @@ public partial class App : Application
             _hotkeyService.HotkeyPressed -= OnHotkeyPressed;
             _hotkeyService.Dispose();
             _hotkeyService = null;
+        }
+
+        if (_mainWindowHotkeyService is not null)
+        {
+            _mainWindowHotkeyService.HotkeyPressed -= OnMainWindowHotkeyPressed;
+            _mainWindowHotkeyService.Dispose();
+            _mainWindowHotkeyService = null;
         }
 
         if (_quickPasteWindow is not null)
@@ -920,6 +1074,63 @@ public partial class App : Application
             _trayIcon.ContextMenu = null;
             _trayIcon.Dispose();
             _trayIcon = null;
+        }
+
+        ReleaseSingleInstanceMutex();
+    }
+
+    private bool TryAcquireSingleInstanceMutex()
+    {
+        try
+        {
+            var mutex = new Mutex(initiallyOwned: false, SingleInstanceMutexName);
+            bool acquired;
+            try
+            {
+                // Briefly wait so self-update restarts can take over once the previous instance exits,
+                // while still deduplicating dual logon triggers (Registry Run + Startup shortcut).
+                acquired = mutex.WaitOne(TimeSpan.FromMilliseconds(1500));
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+
+            if (!acquired)
+            {
+                mutex.Dispose();
+                return false;
+            }
+
+            _singleInstanceMutex = mutex;
+            _ownsSingleInstanceMutex = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"Single-instance mutex check failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private void ReleaseSingleInstanceMutex()
+    {
+        if (_singleInstanceMutex is null)
+            return;
+
+        try
+        {
+            if (_ownsSingleInstanceMutex)
+                _singleInstanceMutex.ReleaseMutex();
+        }
+        catch (ApplicationException)
+        {
+        }
+        finally
+        {
+            _ownsSingleInstanceMutex = false;
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
         }
     }
 

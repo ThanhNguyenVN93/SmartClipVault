@@ -29,10 +29,14 @@ public partial class SettingsWindow : Window
         AutoStartCheck.IsChecked = s.AutoStartWithWindows;
         StartHiddenCheck.IsChecked = s.StartHiddenToTray;
         DoubleClickTrayCheck.IsChecked = s.DoubleClickTrayToToggle;
+        ManageWinClipboardCheck.IsChecked = s.ManageWindowsClipboardHistory;
+        QuickPasteHotkeyBox.Text = s.QuickPasteHotkey;
+        MainWindowHotkeyBox.Text = s.MainWindowHotkey;
         CaptureHistoryCheck.IsChecked = s.CaptureHistory;
         AutoStarCheck.IsChecked = s.AutoStarOnDoubleCopy;
         ExcludedAppsBox.Text = string.Join(Environment.NewLine, s.ExcludedApps);
         AutoClearDaysBox.Text = s.AutoClearDays.ToString(CultureInfo.InvariantCulture);
+        AutoDeleteSensitiveCheck.IsChecked = s.AutoDeleteSensitiveClips;
         IncludeImagesCheck.IsChecked = s.IncludeImagesInBackup;
         AutoBackupBeforeRestoreCheck.IsChecked = s.AutoBackupBeforeRestore;
         PlayToastSoundCheck.IsChecked = s.PlayToastSound;
@@ -179,6 +183,38 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        var quickPasteHotkey = QuickPasteHotkeyBox.Text.Trim();
+        if (!GlobalHotkeyService.TryParseHotkey(quickPasteHotkey, out _, out _))
+        {
+            var msg = Application.Current?.TryFindResource("Settings_InvalidHotkey") as string
+                ?? "Invalid hotkey format. Use modifiers + key, e.g. Ctrl+Shift+V.";
+            MessageBox.Show(this, msg, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            QuickPasteHotkeyBox.Focus();
+            QuickPasteHotkeyBox.SelectAll();
+            return;
+        }
+
+        var mainWindowHotkey = MainWindowHotkeyBox.Text.Trim();
+        if (!GlobalHotkeyService.TryParseHotkey(mainWindowHotkey, out _, out _))
+        {
+            var msg = Application.Current?.TryFindResource("Settings_InvalidHotkey") as string
+                ?? "Invalid hotkey format. Use modifiers + key, e.g. Ctrl+Shift+M.";
+            MessageBox.Show(this, msg, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            MainWindowHotkeyBox.Focus();
+            MainWindowHotkeyBox.SelectAll();
+            return;
+        }
+
+        if (string.Equals(quickPasteHotkey, mainWindowHotkey, StringComparison.OrdinalIgnoreCase))
+        {
+            var msg = Application.Current?.TryFindResource("Settings_DuplicateHotkey") as string
+                ?? "Quick Paste hotkey and Main window hotkey must be different.";
+            MessageBox.Show(this, msg, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            MainWindowHotkeyBox.Focus();
+            MainWindowHotkeyBox.SelectAll();
+            return;
+        }
+
         var scale = 1.0;
         if (FontScaleCombo.SelectedItem is ComboBoxItem item &&
             item.Tag is string tag &&
@@ -239,7 +275,10 @@ public partial class SettingsWindow : Window
             AutoLockMinutes = autoLockMinutes,
             PinHash = current.PinHash,
             PinSalt = current.PinSalt,
-            QuickPasteHotkey = current.QuickPasteHotkey,
+            QuickPasteHotkey = quickPasteHotkey,
+            MainWindowHotkey = mainWindowHotkey,
+            AutoDeleteSensitiveClips = AutoDeleteSensitiveCheck.IsChecked == true,
+            ManageWindowsClipboardHistory = ManageWinClipboardCheck.IsChecked == true,
         };
 
         try
@@ -308,9 +347,12 @@ public partial class SettingsWindow : Window
         if (result != MessageBoxResult.Yes)
             return;
 
-        if (Application.Current is App app && app.MainWindow is MainWindow mw)
+        if (Application.Current is App app)
         {
-            mw.ClearUnpinnedHistoryFromSettings();
+            if (app.MainWindow is MainWindow mw)
+                mw.ClearUnpinnedHistoryFromSettings();
+            else
+                app.GetDatabaseService()?.ClearUnpinnedHistory();
         }
         ToastWindow.ShowToast("History cleared!");
     }
