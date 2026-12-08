@@ -32,8 +32,8 @@ public sealed class UpdateService
         "github-releases.githubusercontent.com"
     ];
 
-    private const long MaxUncompressedBytes = 100L * 1024 * 1024; // 100 MB
-    private const long MaxZipDownloadBytes = 128L * 1024 * 1024;  // 128 MB
+    private const long MaxUncompressedBytes = 512L * 1024 * 1024; // 512 MB (self-contained single-file exe is ~195 MB)
+    private const long MaxZipDownloadBytes = 256L * 1024 * 1024;  // 256 MB
     private const long MaxSha256DownloadBytes = 1L * 1024 * 1024; // 1 MB
     private const long MaxApiResponseBytes = 5L * 1024 * 1024;    // 5 MB
     private const int MaxEntryCount = 10_000;
@@ -475,7 +475,7 @@ public sealed class UpdateService
 
     /// <summary>
     /// Extracts all .exe entries from zipPath into destDir with Zip-Slip protection
-    /// and a 100 MB total uncompressed-size limit (enforced on both header declarations
+    /// and a 512 MB total uncompressed-size limit (enforced on both header declarations
     /// and actual decompressed stream bytes). Cleans up extracted files on failure.
     /// Returns the path of the first .exe extracted.
     /// </summary>
@@ -508,7 +508,7 @@ public sealed class UpdateService
 
             if (entry.Length < 0 || entry.Length > MaxUncompressedBytes - declaredTotal)
                 throw new InvalidOperationException(
-                    "Archive exceeds the 100 MB maximum uncompressed size limit.");
+                    $"Archive exceeds the {MaxUncompressedBytes / (1024 * 1024)} MB maximum uncompressed size limit.");
 
             declaredTotal += entry.Length;
 
@@ -603,7 +603,7 @@ public sealed class UpdateService
             {
                 if (bytesRead > maxTotalBytes - actualTotalBytes)
                     throw new InvalidOperationException(
-                        "Archive exceeds the 100 MB maximum uncompressed size limit.");
+                        $"Archive exceeds the {maxTotalBytes / (1024 * 1024)} MB maximum uncompressed size limit.");
 
                 actualTotalBytes += bytesRead;
                 dest.Write(buffer, 0, bytesRead);

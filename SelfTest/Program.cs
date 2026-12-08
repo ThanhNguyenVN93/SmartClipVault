@@ -330,7 +330,7 @@ Add("ExtractExe_OversizedEntry_Throws", () =>
         var dest = Path.Combine(tmp, "out");
         AssertThrows<InvalidOperationException>(
             () => UpdateService.ExtractExe(zipPath, dest),
-            "100 MB");
+            "512 MB");
     }
     finally { Directory.Delete(tmp, recursive: true); }
 });
@@ -341,7 +341,7 @@ static void WriteFakeOversizedZip(string path)
     // is reported as 101 MB in the central directory and local file header.
     // The actual payload is just 2 bytes, stored (method 0 = STORED).
     // ZipFile.OpenRead reads the central directory; entry.Length comes from that record.
-    const long fakeSize = 101L * 1024 * 1024; // > 100 MB limit
+    const long fakeSize = 513L * 1024 * 1024; // > 512 MB limit
     var fileName = Encoding.ASCII.GetBytes("bomb.exe");
     var data = new byte[] { 0x4D, 0x5A };
 
