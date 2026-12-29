@@ -1,0 +1,11 @@
+# Nhóm 2: Công Cụ Dev, Tìm Kiếm, Diff & Playbook
+
+| Chức năng | Mô tả | File code |
+| :--- | :--- | :--- |
+| **Dev Context Inspector (Preview Pane)** | Tự động nhận diện và thao tác nhanh với: **Unix Timestamp** (`ISO-8601`), **JWT** (`Decode JWT` + hạn `exp`), **Tracking URL** (`Clean URL`), **Windows Path** (`Open Path` / `WSL Path`), **Color** (`HEX ↔ RGB ↔ HSL`), **IPv4/CIDR Subnet**, **Cron Expression**, và **cURL → JS `fetch` / C# `HttpClient`** | `Services/DevToolsService.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs` |
+| **Special Ops (Biến đổi văn bản)** | `Upper/Lower/Camel/SnakeCase`, `JSON Pretty/Minify`, `Base64 Encode/Decode`, `URL Encode/Decode`, `Trim & Dedupe Lines`, `TSV → Markdown Table`, `Lines → JSON Array`, `Lines → SQL IN (...)`, `XML Pretty` (chặn XXE), `Extract JSON Keys`, `SHA-256`, `MD5` | `Services/TextTransformService.cs`, `Services/DevToolsService.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs` |
+| **Tìm kiếm nâng cao** | Lọc lịch sử theo tiền tố `app:` (tên app nguồn), `regex:` (biểu thức chính quy an toàn), và `type:` (`url`, `json`, `jwt`, `color`, `timestamp`, `cron`, `cidr`, `curl`, `image`, `text`) | `MainWindow.xaml.cs` (`MatchesAdvancedSearch`) |
+| **So sánh Clip, Gộp & Lọc trùng** | Thuật toán LCS Diff từng dòng, tính `%` tương đồng (Sørensen–Dice), tìm cặp gần giống (`≥85%`), xóa bản trùng giữ bản mới/ghim/sao, gộp nhiều clip, và **Auto-Dedupe** khi copy | `Services/ClipDiffService.cs`, `Views/ClipDiffWindow.xaml`, `Views/ClipDiffWindow.xaml.cs`, `Data/DatabaseService.cs` (`TryBumpRecentDuplicateClip`), `MainWindow.xaml.cs` |
+| **Board Playbook & Sequence Mini HUD** | Đẩy toàn bộ clip trong 1 Board vào hàng đợi dán tuần tự (`▶ Run`) và hiện thanh HUD nổi góc màn hình (`Queue (N)`, `Skip`, `✕`) | `Views/SequenceHudWindow.xaml`, `Views/SequenceHudWindow.xaml.cs`, `App.xaml.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs` |
+| **QuickPaste & Dán hệ thống** | Popup dán nhanh `Ctrl+Shift+V` (All/Text/Images/Pinned/Prompts), khôi phục cửa sổ đích và giả lập `Ctrl+V` an toàn | `Views/QuickPasteWindow.xaml`, `Views/QuickPasteWindow.xaml.cs`, `Services/PasteHelper.cs` |
+| **Tạo mã QR** | Tạo mã QR trực tiếp từ nội dung clip text để quét sang điện thoại | `Services/QrCodeService.cs`, `MainWindow.xaml.cs` |

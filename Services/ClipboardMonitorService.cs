@@ -31,6 +31,23 @@ public sealed class ClipboardMonitorService : IDisposable
     private const int MaxClipboardChars = 4_000_000;
     private const int MaxClipboardImageBytes = 64 * 1024 * 1024;
     private const uint MaxDecodedImageDimension = 16384;
+    private static int _maxImageWidth;
+
+    public static void ConfigureMaxImageWidth(int maxWidth)
+        => Volatile.Write(ref _maxImageWidth, Math.Max(0, maxWidth));
+
+    private static BitmapTransform CreateDownscaleTransformIfNeeded(uint width, uint height, int maxWidth)
+    {
+        var transform = new BitmapTransform();
+        if (maxWidth > 0 && width > (uint)maxWidth)
+        {
+            var scale = (double)maxWidth / width;
+            transform.ScaledWidth = (uint)maxWidth;
+            transform.ScaledHeight = Math.Max(1u, (uint)Math.Round(height * scale));
+            transform.InterpolationMode = BitmapInterpolationMode.Fant;
+        }
+        return transform;
+    }
     private const ulong MaxDecodedImagePixels = 64_000_000;
     private static readonly IntPtr HwndMessage = new(-3);
 
@@ -55,6 +72,14 @@ public sealed class ClipboardMonitorService : IDisposable
     private CancellationTokenSource? _retryCts;
     private bool _isListening;
     private volatile bool _disposed;
+    private volatile bool _isPaused;
+
+    public void SetPaused(bool paused)
+    {
+        _isPaused = paused;
+        if (paused)
+            ResetDeduplicationState();
+    }
     private byte[]? _lastTextHash;
     private byte[]? _lastImageHash;
     private int _selfWriteDepth;
@@ -274,7 +299,7 @@ public sealed class ClipboardMonitorService : IDisposable
 
         lock (_stateLock)
         {
-            if (_disposed || _selfWriteDepth > 0)
+            if (_disposed || _isPaused || _selfWriteDepth > 0)
                 return true;
 
             if (_suppressedSequenceNumber != 0)
@@ -354,7 +379,7 @@ public sealed class ClipboardMonitorService : IDisposable
 
             for (var attempt = 0; attempt < MaxRetries; attempt++)
             {
-                if (_disposed || cancellationToken.IsCancellationRequested || ShouldSuppressClipboardUpdate())
+                if (_disposed || _isPaused || cancellationToken.IsCancellationRequested || ShouldSuppressClipboardUpdate())
                     return;
 
                 var settings = _settings?.GetSnapshot();
@@ -764,11 +789,12 @@ public sealed class ClipboardMonitorService : IDisposable
                 // CF_DIB (40-byte BITMAPINFOHEADER) uses the 4th byte as padding, not alpha.
                 var biSize = BinaryPrimitives.ReadUInt32LittleEndian(dibBytes.AsSpan(0, 4));
                 var alphaMode = biSize >= 108 ? BitmapAlphaMode.Premultiplied : BitmapAlphaMode.Ignore;
+                var transform = CreateDownscaleTransformIfNeeded(pixelWidth, pixelHeight, Volatile.Read(ref _maxImageWidth));
 
                 using var softwareBitmap = await decoder.GetSoftwareBitmapAsync(
                     BitmapPixelFormat.Bgra8,
                     alphaMode,
-                    new BitmapTransform(),
+                    transform,
                     ExifOrientationMode.RespectExifOrientation,
                     ColorManagementMode.DoNotColorManage).AsTask(cancellationToken).ConfigureAwait(false);
 

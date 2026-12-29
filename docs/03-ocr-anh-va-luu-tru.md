@@ -1,0 +1,11 @@
+# Nhóm 3: Offline OCR, Xử Lý Ảnh & Lưu Trữ
+
+| Chức năng | Mô tả | File code |
+| :--- | :--- | :--- |
+| **Background Windows OCR & Cleanup** | Hàng đợi chạy ngầm trích xuất chữ từ ảnh qua `Windows.Media.Ocr`, hiển thị badge `[OCR]`, `JoinOcrLines` gộp dòng gãy, và `BackfillMissingOcr` quét bổ sung cho ảnh cũ | `Services/OcrService.cs`, `Data/DatabaseService.cs`, `App.xaml.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`, `Views/SettingsWindow.xaml`, `Views/SettingsWindow.xaml.cs` |
+| **Screen Snip 3-trong-1 (`Ctrl+Shift+O`)** | Chụp vùng màn hình bằng Win32 GDI `BitBlt`, chọn chế độ **1: OCR Text**, **2: Copy Image**, **3: Pin Note**, kèm nút **⏱ 3s Delay** | `Views/ScreenSnipWindow.xaml`, `Views/ScreenSnipWindow.xaml.cs`, `Services/OcrService.cs`, `App.xaml.cs`, `MainWindow.xaml.cs` |
+| **Image Lightbox (Zoom / Redact / Crop)** | Double-click ảnh để mở xem lớn (`Ctrl+Wheel` zoom), vẽ ô đen che thông tin (`Redact`), cắt ảnh (`Crop`), `Undo/Reset`, `Copy Image` và `Save to Vault` | `Views/ImageLightboxWindow.xaml`, `Views/ImageLightboxWindow.xaml.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs` |
+| **Sticky Floating Note** | Ghim clip text hoặc ảnh nổi luôn trên cùng màn hình (`Topmost`), kéo thả, đổi độ mờ (`100% / 75%`), copy nhanh | `Views/StickyNoteWindow.xaml`, `Views/StickyNoteWindow.xaml.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs` |
+| **Tối ưu ảnh & Copy JPEG** | Tự động thu nhỏ ảnh chụp màn hình quá lớn (`MaxImageWidth`: Original / 1920px / 2560px), hiển thị độ phân giải + dung lượng KB, nút `Copy JPEG` (chất lượng 85%) | `Services/ClipboardMonitorService.cs`, `Models/AppSettings.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`, `Views/SettingsWindow.xaml`, `Views/SettingsWindow.xaml.cs` |
+| **Storage Insights & Dọn dẹp** | Thống kê số clip, số ảnh, dung lượng (MB), số ảnh mồ côi (`Orphans`), dung lượng Local AI; dọn ảnh mồ côi và xóa ảnh chưa ghim cũ hơn 30 ngày | `Services/StorageService.cs`, `Data/DatabaseService.cs`, `Views/SettingsWindow.xaml`, `Views/SettingsWindow.xaml.cs` |
+| **Export Ảnh+OCR & Export Board** | Xuất ảnh kèm OCR ra `.html` (nhúng Base64 tự chứa, có mã hóa HTML chống XSS) hoặc `.md`; xuất toàn bộ clip trong Board ra `.md` | `Services/StorageService.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs` |

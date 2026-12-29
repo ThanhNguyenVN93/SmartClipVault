@@ -40,6 +40,13 @@ public sealed class UpdateService
     private const int MaxRedirects = 5;
     private const int CopyBufferSize = 81920;
 
+    private static readonly HashSet<string> WindowsReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
     // Set to true only in test/override context to allow http://127.0.0.1 and http://localhost.
     private static volatile bool _allowLocalUrls;
     internal static bool AllowLocalUrls
@@ -663,11 +670,19 @@ public sealed class UpdateService
             if (string.IsNullOrEmpty(segment)
                 || segment == "."
                 || segment == ".."
+                || segment.EndsWith('.')
+                || segment.EndsWith(' ')
                 || segment.IndexOfAny(invalidFileChars) >= 0)
             {
                 throw new InvalidOperationException(
                     $"Zip-Slip detected: entry '{entryFullName}' contains an unsafe path segment.");
             }
+
+            var firstDot = segment.IndexOf('.');
+            var baseName = firstDot >= 0 ? segment[..firstDot] : segment;
+            if (WindowsReservedDeviceNames.Contains(baseName))
+                throw new InvalidOperationException(
+                    $"Unsafe entry path: '{entryFullName}' uses a reserved Windows device name.");
         }
 
         // Canonical path containment check with trailing separator as final safety net.

@@ -154,6 +154,10 @@
     </Window.Resources>
     <DockPanel Margin="12">
         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Export Settings…" Style="{StaticResource DarkButton}"
+                    Margin="0,0,6,0" Click="OnExportSettingsClick"/>
+            <Button Content="Import Settings…" Style="{StaticResource DarkButton}"
+                    Margin="0,0,12,0" Click="OnImportSettingsClick"/>
             <Button Content="Reset to Defaults" Style="{StaticResource DarkButton}"
                     Margin="0,0,12,0" Click="OnResetDefaultsClick"/>
             <Button x:Name="SaveButton" Content="{DynamicResource Settings_Save}" Style="{StaticResource DarkButton}"
@@ -203,6 +207,12 @@
                     <TextBlock Text="{DynamicResource Settings_MainWindowHotkey}" Style="{StaticResource DarkLabel}" Margin="0,8,0,2"/>
                     <TextBox x:Name="MainWindowHotkeyBox" Style="{StaticResource DarkTextBox}" Width="180" HorizontalAlignment="Left"/>
 
+                    <TextBlock Text="{DynamicResource Settings_OcrSnipHotkey}" Style="{StaticResource DarkLabel}" Margin="0,8,0,2"/>
+                    <TextBox x:Name="OcrSnipHotkeyBox" Style="{StaticResource DarkTextBox}" Width="180" HorizontalAlignment="Left"/>
+
+                    <TextBlock Text="{DynamicResource Settings_PromptPaletteHotkey}" Style="{StaticResource DarkLabel}" Margin="0,8,0,2"/>
+                    <TextBox x:Name="PromptPaletteHotkeyBox" Style="{StaticResource DarkTextBox}" Width="180" HorizontalAlignment="Left"/>
+
                     <TextBlock Text="{DynamicResource Settings_FontScale}" Style="{StaticResource DarkLabel}" Margin="0,10,0,4"/>
                     <ComboBox x:Name="FontScaleCombo" Style="{StaticResource DarkCombo}" Width="110" HorizontalAlignment="Left">
                         <ComboBoxItem Tag="0.9" Content="90%"/>
@@ -236,6 +246,10 @@
                               Style="{StaticResource DarkCheck}"/>
                     <CheckBox x:Name="EnableOcrCheck" Content="Enable automatic OCR for images"
                               Style="{StaticResource DarkCheck}"/>
+                    <CheckBox x:Name="CleanBrowserUrlsCheck" Content="Auto-clean tracking URLs from browsers (utm_*, fbclid)"
+                              Style="{StaticResource DarkCheck}"/>
+                    <CheckBox x:Name="TrimTerminalCheck" Content="Auto-trim whitespace from terminal captures"
+                              Style="{StaticResource DarkCheck}"/>
 
                     <TextBlock Text="Max history items" Style="{StaticResource DarkLabel}" Margin="0,10,0,4"/>
                     <ComboBox x:Name="MaxHistoryCombo" Style="{StaticResource DarkCombo}" Width="130" HorizontalAlignment="Left">
@@ -243,6 +257,13 @@
                         <ComboBoxItem Tag="1000" Content="1000"/>
                         <ComboBoxItem Tag="5000" Content="5000"/>
                         <ComboBoxItem Tag="0" Content="Unlimited"/>
+                    </ComboBox>
+
+                    <TextBlock Text="Max image width when capturing" Style="{StaticResource DarkLabel}" Margin="0,10,0,4"/>
+                    <ComboBox x:Name="MaxImageWidthCombo" Style="{StaticResource DarkCombo}" Width="150" HorizontalAlignment="Left">
+                        <ComboBoxItem Tag="0" Content="Original"/>
+                        <ComboBoxItem Tag="1920" Content="1920 px (Full HD)"/>
+                        <ComboBoxItem Tag="2560" Content="2560 px (QHD)"/>
                     </ComboBox>
                 </StackPanel>
             </TabItem>
@@ -252,7 +273,12 @@
                     <TextBlock Text="{DynamicResource Settings_ExcludedApps}" Style="{StaticResource DarkLabel}"/>
                     <TextBox x:Name="ExcludedAppsBox" Style="{StaticResource DarkTextBox}"
                              ToolTip="{DynamicResource Tip_Settings_ExcludedApps}"
-                             Height="64" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"/>
+                             Height="56" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"/>
+
+                    <TextBlock Text="{DynamicResource Settings_CustomRedactTerms}" Style="{StaticResource DarkLabel}" Margin="0,8,0,0"/>
+                    <TextBox x:Name="CustomRedactTermsBox" Style="{StaticResource DarkTextBox}"
+                             ToolTip="{DynamicResource Tip_Settings_CustomRedactTerms}"
+                             Height="56" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"/>
 
                     <TextBlock Text="{DynamicResource Settings_AutoClearDays}" Style="{StaticResource DarkLabel}"/>
                     <TextBox x:Name="AutoClearDaysBox" Style="{StaticResource DarkTextBox}"
@@ -260,6 +286,12 @@
 
                     <CheckBox x:Name="AutoDeleteSensitiveCheck" Content="{DynamicResource Settings_AutoDeleteSensitive}"
                               Style="{StaticResource DarkCheck}" Margin="0,8,0,0"/>
+                    <CheckBox x:Name="AutoDeduplicateCheck" Content="{DynamicResource Settings_AutoDeduplicate}"
+                              Style="{StaticResource DarkCheck}" Margin="0,6,0,0"/>
+                    <CheckBox x:Name="AutoClearClipboardCheck" Content="Auto-clear Windows clipboard 30s after copying secrets"
+                              Style="{StaticResource DarkCheck}" Margin="0,6,0,0"/>
+                    <CheckBox x:Name="BlurOnFocusLossCheck" Content="Privacy screen: hide clips when window loses focus"
+                              Style="{StaticResource DarkCheck}" Margin="0,6,0,0"/>
 
                     <TextBlock Text="Auto-lock after inactivity" Style="{StaticResource DarkLabel}" Margin="0,8,0,4"/>
                     <ComboBox x:Name="AutoLockCombo" Style="{StaticResource DarkCombo}" Width="130" HorizontalAlignment="Left">
@@ -269,8 +301,13 @@
                         <ComboBoxItem Tag="30" Content="30 minutes"/>
                     </ComboBox>
 
-                    <Button Content="Clear All Unpinned History..." Style="{StaticResource DarkButton}"
-                            HorizontalAlignment="Left" Margin="0,10,0,0" Click="OnClearHistoryClick"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <Button Content="Clear All Unpinned History..." Style="{StaticResource DarkButton}"
+                                Margin="0,0,6,0" Click="OnClearHistoryClick"/>
+                        <Button Content="Purge Sensitive Clips Now" Style="{StaticResource DarkButton}"
+                                Foreground="#F48771" Click="OnPurgeSensitiveClick"/>
+                    </StackPanel>
+                    <TextBlock x:Name="SecurityHealthText" Foreground="#9CDCFE" FontSize="11" Margin="0,6,0,0"/>
 
                     <Border BorderBrush="#3A3A3A" BorderThickness="0,1,0,0" Margin="0,10,0,0" Padding="0,8,0,0"
                             ToolTip="{DynamicResource Tip_Settings_PinLock}">
@@ -298,6 +335,8 @@
                               ToolTip="{DynamicResource Tip_Settings_IncludeImages}" Style="{StaticResource DarkCheck}"/>
                     <CheckBox x:Name="AutoBackupBeforeRestoreCheck" Content="{DynamicResource Settings_AutoBackupBeforeRestore}"
                               ToolTip="{DynamicResource Tip_Settings_AutoBackup}" Style="{StaticResource DarkCheck}"/>
+                    <CheckBox x:Name="AutoBackupEvery7DaysCheck" Content="Auto-backup vault locally every 7 days"
+                              Style="{StaticResource DarkCheck}"/>
 
                     <TextBlock Text="Data &amp; Sync Folder (e.g. OneDrive / Google Drive):" Style="{StaticResource DarkLabel}" Margin="0,10,0,4"/>
                     <Grid>
@@ -308,6 +347,23 @@
                         <TextBox x:Name="DataDirectoryBox" Grid.Column="0" Style="{StaticResource DarkTextBox}" IsReadOnly="True"/>
                         <Button Grid.Column="1" Content="Browse..." Style="{StaticResource DarkButton}" Margin="6,0,0,0" Click="OnBrowseDataDirClick"/>
                     </Grid>
+
+                    <Border BorderBrush="#3A3A3A" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Storage Insights &amp; Cleaner" FontWeight="SemiBold" Foreground="#9CDCFE" Margin="0,0,0,4"/>
+                            <TextBlock x:Name="StorageStatsText" Foreground="#CCCCCC" FontSize="11" Margin="0,0,0,8"/>
+                            <WrapPanel Orientation="Horizontal">
+                                <Button Content="Clean Orphan Images" Style="{StaticResource DarkButton}"
+                                        Margin="0,0,6,4" Click="OnCleanOrphanImagesClick"/>
+                                <Button Content="Delete Unpinned Images &gt; 30d" Style="{StaticResource DarkButton}"
+                                        Margin="0,0,6,4" Click="OnDeleteOldImagesClick"/>
+                                <Button Content="Scan Missing OCR" Style="{StaticResource DarkButton}"
+                                        Margin="0,0,6,4" Click="OnBackfillOcrClick"/>
+                                <Button Content="Delete Local AI / Models" Style="{StaticResource DarkButton}"
+                                        Foreground="#F48771" Margin="0,0,0,4" Click="OnDeleteLocalAiClick"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
 
                     <Border BorderBrush="#3A3A3A" BorderThickness="0,1,0,0" Margin="0,14,0,0" Padding="0,12,0,0">
                         <StackPanel>

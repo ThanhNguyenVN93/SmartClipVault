@@ -114,9 +114,71 @@ public class DatabaseService
                     Name TEXT NOT NULL,
                     CreatedAt TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS saved_prompts (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Title TEXT NOT NULL,
+                    Content TEXT NOT NULL,
+                    Trigger TEXT NOT NULL DEFAULT '',
+                    Tags TEXT NOT NULL DEFAULT '',
+                    IsPinned INTEGER NOT NULL DEFAULT 0,
+                    UseCount INTEGER NOT NULL DEFAULT 0,
+                    UpdatedAt TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS saved_prompt_versions (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    PromptId INTEGER NOT NULL,
+                    Content TEXT NOT NULL,
+                    Trigger TEXT NOT NULL DEFAULT '',
+                    SavedAt TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_saved_prompt_versions_prompt_id ON saved_prompt_versions(PromptId, Id DESC);
                 """;
             command.ExecuteNonQuery();
             EnsureClipsSchemaUpToDate(connection);
+            EnsureSavedPromptsSchemaUpToDate(connection);
+        }
+    }
+
+    private static void EnsureSavedPromptsSchemaUpToDate(SqliteConnection connection)
+    {
+        var hasTrigger = false;
+        var hasTags = false;
+        var hasIsPinned = false;
+        using (var pragmaCmd = connection.CreateCommand())
+        {
+            pragmaCmd.CommandText = "PRAGMA table_info(saved_prompts);";
+            using var reader = pragmaCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (reader.IsDBNull(1))
+                    continue;
+                var col = reader.GetString(1);
+                if (string.Equals(col, "Trigger", StringComparison.OrdinalIgnoreCase))
+                    hasTrigger = true;
+                else if (string.Equals(col, "Tags", StringComparison.OrdinalIgnoreCase))
+                    hasTags = true;
+                else if (string.Equals(col, "IsPinned", StringComparison.OrdinalIgnoreCase))
+                    hasIsPinned = true;
+            }
+        }
+
+        if (!hasTrigger)
+        {
+            using var alterCmd = connection.CreateCommand();
+            alterCmd.CommandText = "ALTER TABLE saved_prompts ADD COLUMN Trigger TEXT NOT NULL DEFAULT '';";
+            alterCmd.ExecuteNonQuery();
+        }
+        if (!hasTags)
+        {
+            using var alterCmd = connection.CreateCommand();
+            alterCmd.CommandText = "ALTER TABLE saved_prompts ADD COLUMN Tags TEXT NOT NULL DEFAULT '';";
+            alterCmd.ExecuteNonQuery();
+        }
+        if (!hasIsPinned)
+        {
+            using var alterCmd = connection.CreateCommand();
+            alterCmd.CommandText = "ALTER TABLE saved_prompts ADD COLUMN IsPinned INTEGER NOT NULL DEFAULT 0;";
+            alterCmd.ExecuteNonQuery();
         }
     }
 
@@ -459,6 +521,58 @@ public class DatabaseService
 
             var result = command.ExecuteScalar();
             return result is long id ? id : Convert.ToInt64(result, CultureInfo.InvariantCulture);
+        }
+    }
+
+    public long? TryBumpRecentDuplicateClip(ClipItem item)
+    {
+        if (item.ContentType != ClipContentType.Text ||
+            item.IsSensitive ||
+            string.IsNullOrEmpty(item.TextContent))
+        {
+            return null;
+        }
+
+        var createdAtUtc = item.CreatedAt.Kind switch
+        {
+            DateTimeKind.Utc => item.CreatedAt,
+            DateTimeKind.Local => item.CreatedAt.ToUniversalTime(),
+            _ => DateTime.SpecifyKind(item.CreatedAt, DateTimeKind.Utc)
+        };
+
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var findCmd = connection.CreateCommand();
+            findCmd.CommandText = """
+                SELECT Id FROM clips
+                WHERE ContentType = $contentType
+                  AND IsSensitive = 0
+                  AND PinBoardId IS NULL
+                  AND TextContent = $textContent
+                ORDER BY CreatedAt DESC, Id DESC
+                LIMIT 1;
+                """;
+            findCmd.Parameters.AddWithValue("$contentType", (int)ClipContentType.Text);
+            findCmd.Parameters.AddWithValue("$textContent", item.TextContent);
+
+            var found = findCmd.ExecuteScalar();
+            if (found is null || found == DBNull.Value)
+                return null;
+
+            var id = Convert.ToInt64(found, CultureInfo.InvariantCulture);
+            using var updateCmd = connection.CreateCommand();
+            updateCmd.CommandText = """
+                UPDATE clips
+                SET CreatedAt = $createdAt,
+                    SourceApp = COALESCE($sourceApp, SourceApp)
+                WHERE Id = $id;
+                """;
+            updateCmd.Parameters.AddWithValue("$createdAt", createdAtUtc.ToString("O", CultureInfo.InvariantCulture));
+            updateCmd.Parameters.AddWithValue("$sourceApp", (object?)item.SourceApp ?? DBNull.Value);
+            updateCmd.Parameters.AddWithValue("$id", id);
+            updateCmd.ExecuteNonQuery();
+            return id;
         }
     }
 
@@ -1114,5 +1228,667 @@ public class DatabaseService
         {
             throw new InvalidDataException($"Backup database is invalid or corrupt: {ex.Message}", ex);
         }
+    }
+
+    public Task<List<SavedPrompt>> GetSavedPromptsAsync(CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    SELECT Id, Title, Content, Trigger, Tags, IsPinned, UseCount, UpdatedAt
+                    FROM saved_prompts
+                    ORDER BY IsPinned DESC, UseCount DESC, UpdatedAt DESC, Id DESC;
+                    """;
+
+                var list = new List<SavedPrompt>();
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    list.Add(new SavedPrompt
+                    {
+                        Id = reader.GetInt64(0),
+                        Title = reader.GetString(1),
+                        Content = reader.GetString(2),
+                        Trigger = reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                        Tags = reader.IsDBNull(4) ? string.Empty : reader.GetString(4),
+                        IsPinned = !reader.IsDBNull(5) && reader.GetInt64(5) != 0,
+                        UseCount = reader.GetInt64(6),
+                        UpdatedAt = DateTime.TryParse(
+                            reader.GetString(7),
+                            CultureInfo.InvariantCulture,
+                            DateTimeStyles.RoundtripKind,
+                            out var dt)
+                            ? dt
+                            : DateTime.UtcNow
+                    });
+                }
+                return list;
+            }
+        }, cancellationToken);
+
+    public Task<SavedPrompt> SavePromptAsync(
+        string title,
+        string content,
+        string? trigger = null,
+        string? tags = null,
+        bool? isPinned = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        ArgumentNullException.ThrowIfNull(content);
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var trimmedTitle = title.Trim();
+            var trimmedTrigger = trigger?.Trim() ?? string.Empty;
+            var trimmedTags = tags?.Trim() ?? string.Empty;
+            var now = DateTime.UtcNow;
+            var nowStr = now.ToString("O", CultureInfo.InvariantCulture);
+
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+
+                using (var findCmd = connection.CreateCommand())
+                {
+                    findCmd.CommandText = "SELECT Id, Content, Trigger, Tags, IsPinned, UseCount FROM saved_prompts WHERE LOWER(Title) = LOWER($title) LIMIT 1;";
+                    findCmd.Parameters.AddWithValue("$title", trimmedTitle);
+                    using var reader = findCmd.ExecuteReader();
+                    if (reader.Read())
+                    {
+                        var existingId = reader.GetInt64(0);
+                        var prevContent = reader.GetString(1);
+                        var prevTrigger = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                        var prevTags = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+                        var prevPinned = !reader.IsDBNull(4) && reader.GetInt64(4) != 0;
+                        var useCount = reader.GetInt64(5);
+                        reader.Close();
+
+                        if (!string.Equals(prevContent, content, StringComparison.Ordinal) ||
+                            !string.Equals(prevTrigger, trimmedTrigger, StringComparison.Ordinal))
+                        {
+                            using var verCmd = connection.CreateCommand();
+                            verCmd.CommandText = """
+                                INSERT INTO saved_prompt_versions (PromptId, Content, Trigger, SavedAt)
+                                VALUES ($promptId, $content, $trigger, $savedAt);
+                                DELETE FROM saved_prompt_versions
+                                WHERE PromptId = $promptId
+                                  AND Id NOT IN (
+                                      SELECT Id FROM saved_prompt_versions
+                                      WHERE PromptId = $promptId
+                                      ORDER BY Id DESC
+                                      LIMIT 10
+                                  );
+                                """;
+                            verCmd.Parameters.AddWithValue("$promptId", existingId);
+                            verCmd.Parameters.AddWithValue("$content", prevContent);
+                            verCmd.Parameters.AddWithValue("$trigger", prevTrigger);
+                            verCmd.Parameters.AddWithValue("$savedAt", nowStr);
+                            verCmd.ExecuteNonQuery();
+                        }
+
+                        var finalTrigger = trigger is null ? prevTrigger : trimmedTrigger;
+                        var finalTags = tags is null ? prevTags : trimmedTags;
+                        var finalPinned = isPinned ?? prevPinned;
+
+                        using var updateCmd = connection.CreateCommand();
+                        updateCmd.CommandText = """
+                            UPDATE saved_prompts
+                            SET Title = $title, Content = $content, Trigger = $trigger, Tags = $tags, IsPinned = $isPinned, UpdatedAt = $updatedAt
+                            WHERE Id = $id;
+                            """;
+                        updateCmd.Parameters.AddWithValue("$title", trimmedTitle);
+                        updateCmd.Parameters.AddWithValue("$content", content);
+                        updateCmd.Parameters.AddWithValue("$trigger", finalTrigger);
+                        updateCmd.Parameters.AddWithValue("$tags", finalTags);
+                        updateCmd.Parameters.AddWithValue("$isPinned", finalPinned ? 1 : 0);
+                        updateCmd.Parameters.AddWithValue("$updatedAt", nowStr);
+                        updateCmd.Parameters.AddWithValue("$id", existingId);
+                        updateCmd.ExecuteNonQuery();
+
+                        return new SavedPrompt
+                        {
+                            Id = existingId,
+                            Title = trimmedTitle,
+                            Content = content,
+                            Trigger = finalTrigger,
+                            Tags = finalTags,
+                            IsPinned = finalPinned,
+                            UseCount = useCount,
+                            UpdatedAt = now
+                        };
+                    }
+                }
+
+                var pinnedVal = isPinned ?? false;
+                using var insertCmd = connection.CreateCommand();
+                insertCmd.CommandText = """
+                    INSERT INTO saved_prompts (Title, Content, Trigger, Tags, IsPinned, UseCount, UpdatedAt)
+                    VALUES ($title, $content, $trigger, $tags, $isPinned, 0, $updatedAt);
+                    SELECT last_insert_rowid();
+                    """;
+                insertCmd.Parameters.AddWithValue("$title", trimmedTitle);
+                insertCmd.Parameters.AddWithValue("$content", content);
+                insertCmd.Parameters.AddWithValue("$trigger", trimmedTrigger);
+                insertCmd.Parameters.AddWithValue("$tags", trimmedTags);
+                insertCmd.Parameters.AddWithValue("$isPinned", pinnedVal ? 1 : 0);
+                insertCmd.Parameters.AddWithValue("$updatedAt", nowStr);
+                var newId = Convert.ToInt64(insertCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+
+                return new SavedPrompt
+                {
+                    Id = newId,
+                    Title = trimmedTitle,
+                    Content = content,
+                    Trigger = trimmedTrigger,
+                    Tags = trimmedTags,
+                    IsPinned = pinnedVal,
+                    UseCount = 0,
+                    UpdatedAt = now
+                };
+            }
+        }, cancellationToken);
+    }
+
+    public Task<SavedPrompt?> UpdateSavedPromptAsync(
+        long id,
+        string title,
+        string content,
+        string? trigger = null,
+        string? tags = null,
+        bool? isPinned = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        ArgumentNullException.ThrowIfNull(content);
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var trimmedTitle = title.Trim();
+            var trimmedTrigger = trigger?.Trim() ?? string.Empty;
+            var trimmedTags = tags?.Trim() ?? string.Empty;
+            var now = DateTime.UtcNow;
+            var nowStr = now.ToString("O", CultureInfo.InvariantCulture);
+
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                using var findCmd = connection.CreateCommand();
+                findCmd.CommandText = "SELECT Content, Trigger, Tags, IsPinned, UseCount FROM saved_prompts WHERE Id = $id LIMIT 1;";
+                findCmd.Parameters.AddWithValue("$id", id);
+                using var reader = findCmd.ExecuteReader();
+                if (!reader.Read())
+                    return (SavedPrompt?)null;
+
+                var prevContent = reader.GetString(0);
+                var prevTrigger = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                var prevTags = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+                var prevPinned = !reader.IsDBNull(3) && reader.GetInt64(3) != 0;
+                var useCount = reader.GetInt64(4);
+                reader.Close();
+
+                if (!string.Equals(prevContent, content, StringComparison.Ordinal) ||
+                    !string.Equals(prevTrigger, trimmedTrigger, StringComparison.Ordinal))
+                {
+                    using var verCmd = connection.CreateCommand();
+                    verCmd.CommandText = """
+                        INSERT INTO saved_prompt_versions (PromptId, Content, Trigger, SavedAt)
+                        VALUES ($promptId, $content, $trigger, $savedAt);
+                        DELETE FROM saved_prompt_versions
+                        WHERE PromptId = $promptId
+                          AND Id NOT IN (
+                              SELECT Id FROM saved_prompt_versions
+                              WHERE PromptId = $promptId
+                              ORDER BY Id DESC
+                              LIMIT 10
+                          );
+                        """;
+                    verCmd.Parameters.AddWithValue("$promptId", id);
+                    verCmd.Parameters.AddWithValue("$content", prevContent);
+                    verCmd.Parameters.AddWithValue("$trigger", prevTrigger);
+                    verCmd.Parameters.AddWithValue("$savedAt", nowStr);
+                    verCmd.ExecuteNonQuery();
+                }
+
+                var finalTags = tags is null ? prevTags : trimmedTags;
+                var finalPinned = isPinned ?? prevPinned;
+
+                using var updateCmd = connection.CreateCommand();
+                updateCmd.CommandText = """
+                    UPDATE saved_prompts
+                    SET Title = $title, Content = $content, Trigger = $trigger, Tags = $tags, IsPinned = $isPinned, UpdatedAt = $updatedAt
+                    WHERE Id = $id;
+                    """;
+                updateCmd.Parameters.AddWithValue("$title", trimmedTitle);
+                updateCmd.Parameters.AddWithValue("$content", content);
+                updateCmd.Parameters.AddWithValue("$trigger", trimmedTrigger);
+                updateCmd.Parameters.AddWithValue("$tags", finalTags);
+                updateCmd.Parameters.AddWithValue("$isPinned", finalPinned ? 1 : 0);
+                updateCmd.Parameters.AddWithValue("$updatedAt", nowStr);
+                updateCmd.Parameters.AddWithValue("$id", id);
+                updateCmd.ExecuteNonQuery();
+
+                return new SavedPrompt
+                {
+                    Id = id,
+                    Title = trimmedTitle,
+                    Content = content,
+                    Trigger = trimmedTrigger,
+                    Tags = finalTags,
+                    IsPinned = finalPinned,
+                    UseCount = useCount,
+                    UpdatedAt = now
+                };
+            }
+        }, cancellationToken);
+    }
+
+    public Task SetSavedPromptPinnedAsync(long id, bool isPinned, CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = "UPDATE saved_prompts SET IsPinned = $isPinned WHERE Id = $id;";
+                command.Parameters.AddWithValue("$isPinned", isPinned ? 1 : 0);
+                command.Parameters.AddWithValue("$id", id);
+                command.ExecuteNonQuery();
+            }
+        }, cancellationToken);
+
+    public Task DeleteSavedPromptAsync(long id, CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    DELETE FROM saved_prompt_versions WHERE PromptId = $id;
+                    DELETE FROM saved_prompts WHERE Id = $id;
+                    """;
+                command.Parameters.AddWithValue("$id", id);
+                command.ExecuteNonQuery();
+            }
+        }, cancellationToken);
+
+    public Task IncrementSavedPromptUseCountAsync(long id, CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = "UPDATE saved_prompts SET UseCount = UseCount + 1 WHERE Id = $id;";
+                command.Parameters.AddWithValue("$id", id);
+                command.ExecuteNonQuery();
+            }
+        }, cancellationToken);
+
+    public Task<List<SavedPromptVersion>> GetPromptVersionsAsync(long promptId, CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = """
+                    SELECT Id, PromptId, Content, Trigger, SavedAt
+                    FROM saved_prompt_versions
+                    WHERE PromptId = $promptId
+                    ORDER BY Id DESC
+                    LIMIT 10;
+                    """;
+                command.Parameters.AddWithValue("$promptId", promptId);
+
+                var list = new List<SavedPromptVersion>();
+                using var reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    list.Add(new SavedPromptVersion
+                    {
+                        Id = reader.GetInt64(0),
+                        PromptId = reader.GetInt64(1),
+                        Content = reader.GetString(2),
+                        Trigger = reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                        SavedAt = DateTime.TryParse(
+                            reader.GetString(4),
+                            CultureInfo.InvariantCulture,
+                            DateTimeStyles.RoundtripKind,
+                            out var dt)
+                            ? dt
+                            : DateTime.UtcNow
+                    });
+                }
+                return list;
+            }
+        }, cancellationToken);
+
+    public Task<bool> RestorePromptVersionAsync(long promptId, long versionId, CancellationToken cancellationToken = default)
+        => Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_syncLock)
+            {
+                using var connection = OpenConnection();
+                string? verContent = null;
+                string verTrigger = string.Empty;
+
+                using (var getVer = connection.CreateCommand())
+                {
+                    getVer.CommandText = "SELECT Content, Trigger FROM saved_prompt_versions WHERE Id = $vid AND PromptId = $pid LIMIT 1;";
+                    getVer.Parameters.AddWithValue("$vid", versionId);
+                    getVer.Parameters.AddWithValue("$pid", promptId);
+                    using var reader = getVer.ExecuteReader();
+                    if (!reader.Read())
+                        return false;
+                    verContent = reader.GetString(0);
+                    verTrigger = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                }
+
+                using var updateCmd = connection.CreateCommand();
+                updateCmd.CommandText = """
+                    UPDATE saved_prompts
+                    SET Content = $content, Trigger = $trigger, UpdatedAt = $updatedAt
+                    WHERE Id = $pid;
+                    """;
+                updateCmd.Parameters.AddWithValue("$content", verContent);
+                updateCmd.Parameters.AddWithValue("$trigger", verTrigger);
+                updateCmd.Parameters.AddWithValue("$updatedAt", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                updateCmd.Parameters.AddWithValue("$pid", promptId);
+                return updateCmd.ExecuteNonQuery() > 0;
+            }
+        }, cancellationToken);
+
+    public string? ResolveSavedPromptContent(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return null;
+
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT Content FROM saved_prompts WHERE LOWER(Title) = LOWER($title) LIMIT 1;";
+            cmd.Parameters.AddWithValue("$title", title.Trim());
+            var result = cmd.ExecuteScalar();
+            return result is string s ? s : null;
+        }
+    }
+
+    public string? ResolveBoardContextText(string boardName)
+    {
+        if (string.IsNullOrWhiteSpace(boardName))
+            return null;
+
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT c.TextContent
+                FROM clips c
+                INNER JOIN boards b ON b.Id = c.PinBoardId
+                WHERE LOWER(b.Name) = LOWER($name)
+                  AND c.ContentType = $textType
+                  AND c.IsSensitive = 0
+                  AND c.TextContent IS NOT NULL
+                  AND LENGTH(c.TextContent) > 0
+                ORDER BY c.CreatedAt DESC, c.Id DESC
+                LIMIT 25;
+                """;
+            cmd.Parameters.AddWithValue("$name", boardName.Trim());
+            cmd.Parameters.AddWithValue("$textType", (int)ClipContentType.Text);
+
+            var parts = new List<string>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                    parts.Add(reader.GetString(0));
+            }
+            return parts.Count == 0 ? null : string.Join("\n\n", parts);
+        }
+    }
+
+    public string? ResolveClipAtIndex(int oneBasedIndex)
+    {
+        if (oneBasedIndex < 1)
+            return null;
+
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT TextContent
+                FROM clips
+                WHERE ContentType = $textType
+                  AND IsSensitive = 0
+                  AND TextContent IS NOT NULL
+                  AND LENGTH(TextContent) > 0
+                ORDER BY CreatedAt DESC, Id DESC
+                LIMIT 1 OFFSET $offset;
+                """;
+            cmd.Parameters.AddWithValue("$textType", (int)ClipContentType.Text);
+            cmd.Parameters.AddWithValue("$offset", oneBasedIndex - 1);
+            var result = cmd.ExecuteScalar();
+            return result is string s ? s : null;
+        }
+    }
+
+    public string? ResolveStarredClipsText()
+    {
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT TextContent
+                FROM clips
+                WHERE ContentType = $textType
+                  AND IsSensitive = 0
+                  AND IsStarred = 1
+                  AND TextContent IS NOT NULL
+                  AND LENGTH(TextContent) > 0
+                ORDER BY CreatedAt DESC, Id DESC
+                LIMIT 25;
+                """;
+            cmd.Parameters.AddWithValue("$textType", (int)ClipContentType.Text);
+
+            var parts = new List<string>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                    parts.Add(reader.GetString(0));
+            }
+            return parts.Count == 0 ? null : string.Join("\n\n", parts);
+        }
+    }
+
+    public int GetTotalClipCount()
+    {
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM clips;";
+            return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+    }
+
+    public List<string> GetReferencedImagePaths()
+    {
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT ImagePath FROM clips WHERE ImagePath IS NOT NULL AND LENGTH(ImagePath) > 0;";
+            var paths = new List<string>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                    paths.Add(reader.GetString(0));
+            }
+            return paths;
+        }
+    }
+
+    public int DeleteOldUnpinnedImages(int olderThanDays)
+    {
+        if (olderThanDays <= 0)
+            return 0;
+
+        var cutoffStr = DateTime.UtcNow.AddDays(-olderThanDays).ToString("O", CultureInfo.InvariantCulture);
+        var pathsToDelete = new List<string>();
+        int deletedRows;
+
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using (var sel = connection.CreateCommand())
+            {
+                sel.CommandText = """
+                    SELECT ImagePath FROM clips
+                    WHERE ContentType = $imgType
+                      AND PinBoardId IS NULL
+                      AND IsStarred = 0
+                      AND CreatedAt < $cutoff
+                      AND ImagePath IS NOT NULL;
+                    """;
+                sel.Parameters.AddWithValue("$imgType", (int)ClipContentType.Image);
+                sel.Parameters.AddWithValue("$cutoff", cutoffStr);
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (!reader.IsDBNull(0))
+                        pathsToDelete.Add(reader.GetString(0));
+                }
+            }
+
+            using var del = connection.CreateCommand();
+            del.CommandText = """
+                DELETE FROM clips
+                WHERE ContentType = $imgType
+                  AND PinBoardId IS NULL
+                  AND IsStarred = 0
+                  AND CreatedAt < $cutoff;
+                """;
+            del.Parameters.AddWithValue("$imgType", (int)ClipContentType.Image);
+            del.Parameters.AddWithValue("$cutoff", cutoffStr);
+            deletedRows = del.ExecuteNonQuery();
+        }
+
+        DeleteImageFilesSafely(pathsToDelete);
+
+        if (deletedRows > 0)
+            ClipsDeleted?.Invoke(this, EventArgs.Empty);
+
+        return deletedRows;
+    }
+
+    public List<ClipItem> GetImageClipsMissingOcr(int limit = 100)
+    {
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT Id, ContentType, TextContent, ImagePath, OcrText, IsSensitive, CreatedAt, PinBoardId, IsStarred, SourceApp
+                FROM clips
+                WHERE ContentType = $imgType
+                  AND IsSensitive = 0
+                  AND ImagePath IS NOT NULL
+                  AND LENGTH(ImagePath) > 0
+                  AND (OcrText IS NULL OR LENGTH(TRIM(OcrText)) = 0)
+                ORDER BY CreatedAt DESC, Id DESC
+                LIMIT $limit;
+                """;
+            cmd.Parameters.AddWithValue("$imgType", (int)ClipContentType.Image);
+            cmd.Parameters.AddWithValue("$limit", limit);
+
+            var list = new List<ClipItem>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new ClipItem
+                {
+                    Id = reader.GetInt64(0),
+                    ContentType = (ClipContentType)reader.GetInt32(1),
+                    TextContent = reader.IsDBNull(2) ? null : reader.GetString(2),
+                    ImagePath = reader.IsDBNull(3) ? null : reader.GetString(3),
+                    OcrText = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    IsSensitive = reader.GetInt64(5) != 0,
+                    CreatedAt = DateTime.TryParse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dt) ? dt : DateTime.UtcNow,
+                    PinBoardId = reader.IsDBNull(7) ? null : reader.GetInt64(7),
+                    IsStarred = !reader.IsDBNull(8) && reader.GetInt64(8) != 0,
+                    SourceApp = reader.IsDBNull(9) ? null : reader.GetString(9)
+                });
+            }
+            return list;
+        }
+    }
+
+    public int GetSensitiveClipCount()
+    {
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM clips WHERE IsSensitive = 1;";
+            return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+    }
+
+    public int PurgeAllSensitiveClips()
+    {
+        var imagePaths = new List<string>();
+        int deleted;
+        lock (_syncLock)
+        {
+            using var connection = OpenConnection();
+            using var tx = connection.BeginTransaction();
+
+            using (var sel = connection.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT ImagePath FROM clips WHERE IsSensitive = 1 AND ImagePath IS NOT NULL;";
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (!reader.IsDBNull(0))
+                        imagePaths.Add(reader.GetString(0));
+                }
+            }
+
+            using (var cmd = connection.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM clips WHERE IsSensitive = 1;";
+                deleted = cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+
+        DeleteImageFilesSafely(imagePaths);
+
+        if (deleted > 0)
+            ClipsDeleted?.Invoke(this, EventArgs.Empty);
+
+        return deleted;
     }
 }

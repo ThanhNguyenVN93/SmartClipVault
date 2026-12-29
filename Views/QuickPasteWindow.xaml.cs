@@ -52,7 +52,8 @@ public partial class QuickPasteWindow : Window
     private record ClipRow(
         int Index,
         string Preview,
-        ClipItem Clip,
+        ClipItem? Clip,
+        SavedPrompt? Prompt,
         ImageSource? Thumbnail,
         Visibility ImageVisibility,
         Visibility TextVisibility,
@@ -61,7 +62,7 @@ public partial class QuickPasteWindow : Window
         Brush PinButtonForeground,
         string PinTooltip);
 
-    private enum QuickFilter { All, Text, Image, Pinned }
+    private enum QuickFilter { All, Text, Image, Pinned, Prompts }
 
     private static readonly Brush ActiveFilterBrush = CreateFrozenBrush(0x26, 0x4F, 0x78);
     private static readonly Brush InactiveFilterBrush = CreateFrozenBrush(0x2D, 0x2D, 0x30);
@@ -76,6 +77,8 @@ public partial class QuickPasteWindow : Window
 
     private List<ClipItem> _allClips = [];
     private List<ClipItem> _clips = [];
+    private List<SavedPrompt> _allPrompts = [];
+    private List<ClipRow> _displayedRows = [];
     private QuickFilter _activeFilter = QuickFilter.All;
     private string _searchText = string.Empty;
     private readonly Dictionary<string, string> _dimensionsCache = new(StringComparer.OrdinalIgnoreCase);
@@ -180,7 +183,7 @@ public partial class QuickPasteWindow : Window
         var selectedRow = ClipList.SelectedItem as ClipRow;
         if (selectedRow is null && ClipList.Items.Count > 0)
             selectedRow = ClipList.Items[0] as ClipRow;
-        if (selectedRow is null)
+        if (selectedRow?.Clip is null)
             return;
 
         var confirmMsg = TryFindResource("Dlg_ConfirmDelete") as string ?? "Delete this clip permanently?";
@@ -234,10 +237,11 @@ public partial class QuickPasteWindow : Window
         }
     }
 
-    public void BeginLoading()
+    public void BeginLoading(bool startOnPrompts = false)
     {
         _clips = [];
-        _activeFilter = QuickFilter.All;
+        _displayedRows = [];
+        _activeFilter = startOnPrompts ? QuickFilter.Prompts : QuickFilter.All;
         _searchText = string.Empty;
         SearchBox.Text = string.Empty;
         ClipList.ItemsSource = null;
@@ -245,11 +249,13 @@ public partial class QuickPasteWindow : Window
         ClipList.Visibility = Visibility.Visible;
     }
 
-    public void LoadClips(IEnumerable<ClipItem> clips)
+    public void LoadClips(IEnumerable<ClipItem> clips, IEnumerable<SavedPrompt>? savedPrompts = null)
     {
         ArgumentNullException.ThrowIfNull(clips);
 
         _allClips = [.. clips];
+        if (savedPrompts is not null)
+            _allPrompts = [.. savedPrompts];
         ApplyFilter();
     }
 
@@ -277,6 +283,12 @@ public partial class QuickPasteWindow : Window
         ApplyFilter();
     }
 
+    private void OnFilterPromptsClick(object sender, RoutedEventArgs e)
+    {
+        _activeFilter = QuickFilter.Prompts;
+        ApplyFilter();
+    }
+
     private void OnSearchBoxTextChanged(object sender, TextChangedEventArgs e)
     {
         _searchText = SearchBox.Text;
@@ -300,63 +312,115 @@ public partial class QuickPasteWindow : Window
         FilterTextButton.Background = _activeFilter == QuickFilter.Text ? ActiveFilterBrush : InactiveFilterBrush;
         FilterImagesButton.Background = _activeFilter == QuickFilter.Image ? ActiveFilterBrush : InactiveFilterBrush;
         FilterPinnedButton.Background = _activeFilter == QuickFilter.Pinned ? ActiveFilterBrush : InactiveFilterBrush;
-
-        IEnumerable<ClipItem> source = _activeFilter switch
-        {
-            QuickFilter.Text => _allClips.Where(c => c.ContentType == ClipContentType.Text),
-            QuickFilter.Image => _allClips.Where(c => c.ContentType == ClipContentType.Image),
-            QuickFilter.Pinned => _allClips.Where(c => c.PinBoardId.HasValue),
-            _ => _allClips
-        };
-
-        if (!string.IsNullOrEmpty(_searchText))
-        {
-            var search = _searchText;
-            source = source.Where(c =>
-                (c.TextContent?.Contains(search, StringComparison.OrdinalIgnoreCase) == true) ||
-                (c.OcrText?.Contains(search, StringComparison.OrdinalIgnoreCase) == true));
-        }
-
-        _clips = [.. source];
-
-        var pinTip = TryFindResource("QuickPaste_PinTip") as string ?? "Pin to board";
-        var unpinTip = TryFindResource("QuickPaste_UnpinTip") as string ?? "Unpin from board";
-        var pinnedLabel = TryFindResource("QuickPaste_PinnedBadge") as string ?? "Pinned";
+        FilterPromptsButton.Background = _activeFilter == QuickFilter.Prompts ? ActiveFilterBrush : InactiveFilterBrush;
 
         var rows = new List<ClipRow>();
-        var count = Math.Min(_clips.Count, 9);
-        for (int i = 0; i < count; i++)
+        var triggerQuery = _searchText.Trim();
+        var isTriggerSearch = _activeFilter == QuickFilter.All &&
+                              (triggerQuery.StartsWith('/') || triggerQuery.StartsWith(';'));
+
+        if (_activeFilter == QuickFilter.Prompts || isTriggerSearch)
         {
-            var clip = _clips[i];
-            ImageSource? thumb = null;
-            string? dims = null;
-            if (clip.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(clip.ImagePath))
+            IEnumerable<SavedPrompt> promptSource = _allPrompts;
+            if (!string.IsNullOrEmpty(triggerQuery))
             {
-                thumb = LoadPreviewImage(clip.ImagePath);
-                if (thumb is not null)
-                    dims = GetImageDimensions(clip.ImagePath);
+                promptSource = promptSource.Where(p =>
+                    (!string.IsNullOrEmpty(p.Trigger) && p.Trigger.Contains(triggerQuery, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(p.Tags) && p.Tags.Contains(triggerQuery, StringComparison.OrdinalIgnoreCase)) ||
+                    p.Title.Contains(triggerQuery, StringComparison.OrdinalIgnoreCase) ||
+                    p.Content.Contains(triggerQuery, StringComparison.OrdinalIgnoreCase));
             }
 
-            var timestamp = FormatRelativeTimestamp(clip.CreatedAt);
-            var isPinned = clip.PinBoardId.HasValue;
-            var metaInfo = dims is not null ? $"{dims}  {timestamp}" : timestamp;
-            if (isPinned)
-                metaInfo = $"{metaInfo}  ·  {pinnedLabel}";
+            foreach (var p in promptSource.Take(9))
+            {
+                var pinBadge = p.IsPinned ? "📌 " : "★ ";
+                var triggerTag = string.IsNullOrWhiteSpace(p.Trigger) ? string.Empty : $"[{p.Trigger}]  ";
+                var tagsTag = string.IsNullOrWhiteSpace(p.Tags) ? string.Empty : $"{p.Tags}  ·  ";
+                var preview = $"{pinBadge}{p.Title} — {p.Content.ReplaceLineEndings(" ").Trim()}";
+                if (preview.Length > 120)
+                    preview = preview[..117] + "...";
 
-            var hasImage = thumb is not null;
-            rows.Add(new ClipRow(
-                i + 1,
-                PasteHelper.FormatClipPreview(clip),
-                clip,
-                thumb,
-                hasImage ? Visibility.Visible : Visibility.Collapsed,
-                hasImage ? Visibility.Collapsed : Visibility.Visible,
-                metaInfo,
-                isPinned ? PinnedButtonBg : UnpinnedButtonBg,
-                isPinned ? PinnedButtonFg : UnpinnedButtonFg,
-                isPinned ? unpinTip : pinTip));
+                rows.Add(new ClipRow(
+                    rows.Count + 1,
+                    preview,
+                    null,
+                    p,
+                    null,
+                    Visibility.Collapsed,
+                    Visibility.Visible,
+                    $"{triggerTag}{tagsTag}Prompt · {p.UseCount}x",
+                    UnpinnedButtonBg,
+                    UnpinnedButtonFg,
+                    string.Empty));
+            }
         }
 
+        if (_activeFilter != QuickFilter.Prompts)
+        {
+            IEnumerable<ClipItem> source = _activeFilter switch
+            {
+                QuickFilter.Text => _allClips.Where(c => c.ContentType == ClipContentType.Text),
+                QuickFilter.Image => _allClips.Where(c => c.ContentType == ClipContentType.Image),
+                QuickFilter.Pinned => _allClips.Where(c => c.PinBoardId.HasValue),
+                _ => _allClips
+            };
+
+            if (!string.IsNullOrEmpty(_searchText))
+            {
+                var search = _searchText;
+                source = source.Where(c =>
+                    !c.IsSensitive &&
+                    ((c.TextContent?.Contains(search, StringComparison.OrdinalIgnoreCase) == true) ||
+                     (c.OcrText?.Contains(search, StringComparison.OrdinalIgnoreCase) == true)));
+            }
+
+            _clips = [.. source];
+
+            var pinTip = TryFindResource("QuickPaste_PinTip") as string ?? "Pin to board";
+            var unpinTip = TryFindResource("QuickPaste_UnpinTip") as string ?? "Unpin from board";
+            var pinnedLabel = TryFindResource("QuickPaste_PinnedBadge") as string ?? "Pinned";
+
+            var remaining = 9 - rows.Count;
+            var count = Math.Min(_clips.Count, remaining);
+            for (int i = 0; i < count; i++)
+            {
+                var clip = _clips[i];
+                ImageSource? thumb = null;
+                string? dims = null;
+                if (!clip.IsSensitive && clip.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(clip.ImagePath))
+                {
+                    thumb = LoadPreviewImage(clip.ImagePath);
+                    if (thumb is not null)
+                        dims = GetImageDimensions(clip.ImagePath);
+                }
+
+                var timestamp = FormatRelativeTimestamp(clip.CreatedAt);
+                var isPinned = clip.PinBoardId.HasValue;
+                var metaInfo = dims is not null ? $"{dims}  {timestamp}" : timestamp;
+                if (isPinned)
+                    metaInfo = $"{metaInfo}  ·  {pinnedLabel}";
+
+                var hasImage = thumb is not null;
+                rows.Add(new ClipRow(
+                    rows.Count + 1,
+                    PasteHelper.FormatClipPreview(clip),
+                    clip,
+                    null,
+                    thumb,
+                    hasImage ? Visibility.Visible : Visibility.Collapsed,
+                    hasImage ? Visibility.Collapsed : Visibility.Visible,
+                    metaInfo,
+                    isPinned ? PinnedButtonBg : UnpinnedButtonBg,
+                    isPinned ? PinnedButtonFg : UnpinnedButtonFg,
+                    isPinned ? unpinTip : pinTip));
+            }
+        }
+        else
+        {
+            _clips = [];
+        }
+
+        _displayedRows = rows;
         ClipList.ItemsSource = rows;
         if (rows.Count > 0)
         {
@@ -486,11 +550,61 @@ public partial class QuickPasteWindow : Window
 
     private async System.Threading.Tasks.Task PasteAtIndexAsync(int idx)
     {
-        if (_isPasting || idx < 0 || idx >= _clips.Count)
+        if (_isPasting || idx < 0 || idx >= _displayedRows.Count)
             return;
 
-        var clip = _clips[idx];
-        if (clip.IsSensitive)
+        var row = _displayedRows[idx];
+        if (row.Prompt is SavedPrompt prompt)
+        {
+            _isPasting = true;
+            try
+            {
+                var latestText = _allClips
+                    .FirstOrDefault(c => c.ContentType == ClipContentType.Text &&
+                                         !c.IsSensitive &&
+                                         !string.IsNullOrEmpty(c.TextContent))
+                    ?.TextContent;
+
+                var appRef = Application.Current as App;
+                Func<string, string?>? includeResolver = appRef is null ? null : appRef.ResolveSavedPromptContent;
+                Func<string, string?>? boardResolver = appRef is null ? null : appRef.ResolveBoardContextText;
+                Func<int, string?>? indexedClipResolver = appRef is null ? null : appRef.ResolveClipAtIndex;
+                Func<string?>? starredResolver = appRef is null ? null : appRef.ResolveStarredClipsText;
+
+                if (PlaceholderService.HasInteractiveVariables(prompt.Content, includeResolver))
+                {
+                    Hide();
+                    var expanded = PromptVariablesWindow.PromptAndExpand(null, prompt.Content, latestText, includeResolver, boardResolver, indexedClipResolver, starredResolver);
+                    if (expanded is null)
+                        return;
+                    PlaceholderService.SetLastOutput(expanded);
+                    await PasteHelper.PasteTextAsync(expanded, null).ConfigureAwait(true);
+                }
+                else
+                {
+                    var expanded = PlaceholderService.Expand(prompt.Content, latestText, null, includeResolver, boardResolver, indexedClipResolver, starredResolver);
+                    PlaceholderService.SetLastOutput(expanded);
+                    await PasteHelper.PasteTextAsync(expanded, Hide).ConfigureAwait(true);
+                }
+
+                if (appRef is not null)
+                    await appRef.IncrementSavedPromptUseCountAsync(prompt.Id).ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"QuickPaste prompt failed: {ex}");
+                if (IsVisible)
+                    Hide();
+            }
+            finally
+            {
+                _isPasting = false;
+            }
+            return;
+        }
+
+        var clip = row.Clip;
+        if (clip is null || clip.IsSensitive)
             return;
 
         _isPasting = true;
@@ -499,7 +613,32 @@ public partial class QuickPasteWindow : Window
             if (clip.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(clip.ImagePath))
                 await PasteHelper.PasteImageAsync(clip.ImagePath, Hide).ConfigureAwait(true);
             else if (!string.IsNullOrEmpty(clip.TextContent))
-                await PasteHelper.PasteTextAsync(clip.TextContent, Hide).ConfigureAwait(true);
+            {
+                var textToPaste = clip.TextContent;
+                if (PlaceholderService.HasPlaceholders(textToPaste))
+                {
+                    var latestText = _clips
+                        .FirstOrDefault(c => c.Id != clip.Id &&
+                                             c.ContentType == ClipContentType.Text &&
+                                             !c.IsSensitive &&
+                                             !string.IsNullOrEmpty(c.TextContent))
+                        ?.TextContent;
+
+                    if (PlaceholderService.HasInteractiveVariables(textToPaste))
+                    {
+                        Hide();
+                        var expanded = PromptVariablesWindow.PromptAndExpand(null, textToPaste, latestText);
+                        if (expanded is null)
+                            return;
+                        await PasteHelper.PasteTextAsync(expanded, null).ConfigureAwait(true);
+                        return;
+                    }
+
+                    textToPaste = PlaceholderService.Expand(textToPaste, latestText);
+                }
+
+                await PasteHelper.PasteTextAsync(textToPaste, Hide).ConfigureAwait(true);
+            }
             else
                 Hide();
         }

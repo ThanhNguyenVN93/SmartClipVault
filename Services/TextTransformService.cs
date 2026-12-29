@@ -4,6 +4,8 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace SmartClipVault.Services;
 
@@ -131,4 +133,123 @@ public static partial class TextTransformService
 
     private static List<string> SplitWords(string text)
         => WordSplitterRegex().Split(text).Where(p => !string.IsNullOrEmpty(p)).ToList();
+
+    public static string TsvToMarkdownTable(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return text ?? string.Empty;
+
+        var lines = text.Split(["\r\n", "\r", "\n"], StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0)
+            return text;
+
+        var rows = lines.Select(l => l.Split('\t').Select(c => c.Trim().Replace("|", "\\|", StringComparison.Ordinal)).ToArray()).ToList();
+        var colCount = rows.Max(r => r.Length);
+        if (colCount <= 1)
+            return text;
+
+        var sb = new StringBuilder();
+        for (int r = 0; r < rows.Count; r++)
+        {
+            var cells = new string[colCount];
+            for (int c = 0; c < colCount; c++)
+                cells[c] = c < rows[r].Length ? rows[r][c] : string.Empty;
+
+            sb.Append("| ").Append(string.Join(" | ", cells)).AppendLine(" |");
+            if (r == 0)
+            {
+                sb.Append("| ").Append(string.Join(" | ", Enumerable.Repeat("---", colCount))).AppendLine(" |");
+            }
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    public static string LinesToJsonArray(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return "[]";
+
+        var items = text.Split(["\r\n", "\r", "\n"], StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0)
+            .ToArray();
+
+        return JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    public static string LinesToSqlIn(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return "IN ()";
+
+        var items = text.Split(["\r\n", "\r", "\n"], StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0)
+            .Select(l => $"'{l.Replace("'", "''", StringComparison.Ordinal)}'");
+
+        return $"IN ({string.Join(", ", items)})";
+    }
+
+    public static string XmlPretty(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return text ?? string.Empty;
+
+        try
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+            using var sr = new System.IO.StringReader(text);
+            using var reader = XmlReader.Create(sr, settings);
+            var doc = XDocument.Load(reader);
+            return doc.ToString(SaveOptions.None);
+        }
+        catch
+        {
+            return text;
+        }
+    }
+
+    public static string ExtractJsonKeys(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return text ?? string.Empty;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var keys = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            CollectJsonKeys(doc.RootElement, string.Empty, keys, seen);
+            return keys.Count == 0 ? text : string.Join(Environment.NewLine, keys);
+        }
+        catch (JsonException)
+        {
+            return text;
+        }
+    }
+
+    private static void CollectJsonKeys(JsonElement el, string prefix, List<string> keys, HashSet<string> seen)
+    {
+        if (keys.Count >= 200)
+            return;
+
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in el.EnumerateObject())
+            {
+                var path = string.IsNullOrEmpty(prefix) ? prop.Name : $"{prefix}.{prop.Name}";
+                if (seen.Add(path))
+                    keys.Add(path);
+                CollectJsonKeys(prop.Value, path, keys, seen);
+            }
+        }
+        else if (el.ValueKind == JsonValueKind.Array && el.GetArrayLength() > 0)
+        {
+            CollectJsonKeys(el[0], prefix, keys, seen);
+        }
+    }
 }

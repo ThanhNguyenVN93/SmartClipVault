@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -26,6 +27,8 @@ public static class PasteHelper
     private const ushort VK_LMENU = 0xA4;
     private const ushort VK_RMENU = 0xA5;
     private const ushort VK_RCONTROL = 0xA3;
+    private const ushort VK_LWIN = 0x5B;
+    private const ushort VK_RWIN = 0x5C;
     private const ushort VK_V = 0x56;
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
@@ -296,6 +299,103 @@ public static class PasteHelper
         }, cancellationToken);
     }
 
+    private static readonly byte[] DpapiImageMagic = "SCVDPAPI"u8.ToArray();
+
+    public static bool ProtectImageFileInPlace(string validatedPath)
+    {
+        if (string.IsNullOrWhiteSpace(validatedPath) || !File.Exists(validatedPath))
+            return false;
+
+        var tmp = $"{validatedPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            var plainBytes = File.ReadAllBytes(validatedPath);
+            if (plainBytes.Length >= DpapiImageMagic.Length &&
+                plainBytes.AsSpan(0, DpapiImageMagic.Length).SequenceEqual(DpapiImageMagic))
+            {
+                return true;
+            }
+
+            var protectedBytes = ProtectedData.Protect(plainBytes, null, DataProtectionScope.CurrentUser);
+            CryptographicOperations.ZeroMemory(plainBytes);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(DpapiImageMagic);
+                fs.Write(protectedBytes);
+                fs.Flush(true);
+            }
+            File.Move(tmp, validatedPath, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            Trace.TraceWarning($"Failed to DPAPI-protect image '{validatedPath}': {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tmp))
+                    File.Delete(tmp);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    internal static bool IsDpapiProtectedImageFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return false;
+            Span<byte> header = stackalloc byte[8];
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return fs.Read(header) == 8 && header.SequenceEqual(DpapiImageMagic);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static Stream OpenValidatedImageStream(string validatedPath)
+    {
+        var fs = new FileStream(
+            validatedPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+
+        try
+        {
+            if (fs.Length >= DpapiImageMagic.Length)
+            {
+                Span<byte> header = stackalloc byte[8];
+                if (fs.Read(header) == 8 && header.SequenceEqual(DpapiImageMagic))
+                {
+                    var encLen = checked((int)(fs.Length - DpapiImageMagic.Length));
+                    var encBytes = new byte[encLen];
+                    fs.ReadExactly(encBytes);
+                    fs.Dispose();
+
+                    var plainBytes = ProtectedData.Unprotect(encBytes, null, DataProtectionScope.CurrentUser);
+                    return new MemoryStream(plainBytes, writable: false);
+                }
+            }
+
+            fs.Position = 0;
+            return fs;
+        }
+        catch
+        {
+            fs.Dispose();
+            throw;
+        }
+    }
+
     internal static bool TryGetValidatedImageDimensions(string validatedPath, out int pixelWidth, out int pixelHeight)
     {
         pixelWidth = 0;
@@ -303,15 +403,11 @@ public static class PasteHelper
 
         try
         {
-            using var stream = new FileStream(
-                validatedPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
+            using var stream = OpenValidatedImageStream(validatedPath);
 
             return TryReadValidatedFrameDimensions(stream, validatedPath, out pixelWidth, out pixelHeight);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidOperationException or FormatException or ArgumentException or ExternalException or OutOfMemoryException or ThreadStateException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidOperationException or FormatException or ArgumentException or ExternalException or OutOfMemoryException or ThreadStateException or CryptographicException)
         {
             Trace.TraceWarning($"Failed to inspect clipboard image '{validatedPath}': {ex.GetType().Name}: {ex.Message}");
             return false;
@@ -325,11 +421,7 @@ public static class PasteHelper
     {
         try
         {
-            using var stream = new FileStream(
-                validatedPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
+            using var stream = OpenValidatedImageStream(validatedPath);
 
             if (!TryReadValidatedFrameDimensions(stream, validatedPath, out var pw, out var ph))
                 return null;
@@ -500,8 +592,12 @@ public static class PasteHelper
 
         // Allow the target window on Windows 11 to process activation and keyboard focus before Ctrl+V.
         await Task.Delay(PasteFocusDelayMs, cancellationToken).ConfigureAwait(true);
-        if (_previousForeground != IntPtr.Zero && IsWindow(_previousForeground))
+        if (_previousForeground != IntPtr.Zero &&
+            IsWindow(_previousForeground) &&
+            GetForegroundWindow() == _previousForeground)
+        {
             SendCtrlV();
+        }
     }
 
     private static void RestorePreviousForegroundWindow()
@@ -548,12 +644,14 @@ public static class PasteHelper
     {
         var inputs = new List<INPUT>(9);
 
-        // Release any physically held Shift/Alt/Right-Ctrl keys from the hotkey chord so Ctrl+V isn't altered.
+        // Release any physically held Shift/Alt/Right-Ctrl/Win keys from the hotkey chord so Ctrl+V isn't altered.
         ReleaseKeyIfPressed(inputs, VK_LSHIFT, isExtended: false);
         ReleaseKeyIfPressed(inputs, VK_RSHIFT, isExtended: false);
         ReleaseKeyIfPressed(inputs, VK_LMENU, isExtended: false);
         ReleaseKeyIfPressed(inputs, VK_RMENU, isExtended: true);
         ReleaseKeyIfPressed(inputs, VK_RCONTROL, isExtended: true);
+        ReleaseKeyIfPressed(inputs, VK_LWIN, isExtended: true);
+        ReleaseKeyIfPressed(inputs, VK_RWIN, isExtended: true);
 
         inputs.Add(CreateKeyboardInput(VK_CONTROL, keyUp: false));
         inputs.Add(CreateKeyboardInput(VK_V, keyUp: false));

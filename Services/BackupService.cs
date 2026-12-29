@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using SmartClipVault.Data;
@@ -13,8 +15,13 @@ namespace SmartClipVault.Services;
 public class BackupService : IDisposable
 {
     private const long MaxExtractBytes = 512L * 1024 * 1024; // 512 MB
+    private const long MaxEncryptedBytes = 256L * 1024 * 1024; // 256 MB
     private const int MaxEntryCount = 100_000;
     private const int CopyBufferSize = 81920;
+    private const int Pbkdf2IterationsV1 = 100_000;
+    private const int Pbkdf2IterationsV2 = 600_000;
+    private static readonly byte[] EncryptedMagicV1 = "SCVB1"u8.ToArray();
+    private static readonly byte[] EncryptedMagicV2 = "SCVB2"u8.ToArray();
 
     private static readonly HashSet<string> WindowsReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -35,6 +42,174 @@ public class BackupService : IDisposable
         _imageDirectory = string.IsNullOrWhiteSpace(imageDirectory)
             ? ClipboardMonitorService.ImageDirectory
             : imageDirectory;
+    }
+
+    public async Task ExportEncryptedAsync(
+        string outputPath,
+        string password,
+        bool includeImages = true,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        ArgumentException.ThrowIfNullOrEmpty(password);
+
+        var tempZip = Path.Combine(Path.GetTempPath(), $"scv-enc-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await ExportAsync(tempZip, includeImages, ct).ConfigureAwait(false);
+            EncryptZipToFile(tempZip, outputPath, password);
+        }
+        finally
+        {
+            TryDeleteFile(tempZip);
+        }
+    }
+
+    public async Task RestoreEncryptedAsync(
+        string encryptedPath,
+        string password,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(encryptedPath);
+        ArgumentException.ThrowIfNullOrEmpty(password);
+
+        var tempZip = Path.Combine(Path.GetTempPath(), $"scv-dec-{Guid.NewGuid():N}.zip");
+        try
+        {
+            DecryptFileToZip(encryptedPath, tempZip, password);
+            await RestoreAsync(tempZip, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            TryDeleteFile(tempZip);
+        }
+    }
+
+    public static bool IsEncryptedBackupFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return false;
+            Span<byte> header = stackalloc byte[5];
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return fs.Read(header) == 5 &&
+                (header.SequenceEqual(EncryptedMagicV2) || header.SequenceEqual(EncryptedMagicV1));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void EncryptZipToFile(string zipPath, string outputPath, string password)
+    {
+        var plainBytes = File.ReadAllBytes(zipPath);
+        byte[]? passwordBytes = null;
+        byte[]? key = null;
+        var tmpOut = $"{outputPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            if (plainBytes.Length > MaxEncryptedBytes)
+                throw new InvalidDataException("Backup archive exceeds 256 MB encryption limit.");
+
+            var salt = RandomNumberGenerator.GetBytes(16);
+            var nonce = RandomNumberGenerator.GetBytes(12);
+            passwordBytes = Encoding.UTF8.GetBytes(password);
+            key = Rfc2898DeriveBytes.Pbkdf2(
+                passwordBytes,
+                salt,
+                Pbkdf2IterationsV2,
+                HashAlgorithmName.SHA256,
+                32);
+
+            var ciphertext = new byte[plainBytes.Length];
+            var tag = new byte[16];
+            using (var aes = new AesGcm(key, 16))
+                aes.Encrypt(nonce, plainBytes, ciphertext, tag, EncryptedMagicV2);
+
+            var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrWhiteSpace(dir))
+                Directory.CreateDirectory(dir);
+
+            using (var fs = new FileStream(tmpOut, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(EncryptedMagicV2);
+                fs.Write(salt);
+                fs.Write(nonce);
+                fs.Write(tag);
+                fs.Write(ciphertext);
+                fs.Flush(true);
+            }
+            File.Move(tmpOut, outputPath, overwrite: true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+            if (passwordBytes is not null) CryptographicOperations.ZeroMemory(passwordBytes);
+            if (key is not null) CryptographicOperations.ZeroMemory(key);
+            TryDeleteFile(tmpOut);
+        }
+    }
+
+    public static void DecryptFileToZip(string encryptedPath, string destZipPath, string password)
+    {
+        var info = new FileInfo(encryptedPath);
+        if (!info.Exists)
+            throw new FileNotFoundException("Encrypted backup file not found.", encryptedPath);
+        if (info.Length < 5 + 16 + 12 + 16 || info.Length > MaxEncryptedBytes + 64)
+            throw new InvalidDataException("Encrypted backup file is invalid or too large.");
+
+        var allBytes = File.ReadAllBytes(encryptedPath);
+        var headerSpan = allBytes.AsSpan(0, 5);
+        byte[] magic;
+        int iterations;
+        if (headerSpan.SequenceEqual(EncryptedMagicV2))
+        {
+            magic = EncryptedMagicV2;
+            iterations = Pbkdf2IterationsV2;
+        }
+        else if (headerSpan.SequenceEqual(EncryptedMagicV1))
+        {
+            magic = EncryptedMagicV1;
+            iterations = Pbkdf2IterationsV1;
+        }
+        else
+        {
+            throw new InvalidDataException("Not a valid SmartClipVault encrypted backup file.");
+        }
+
+        var salt = allBytes.AsSpan(5, 16);
+        var nonce = allBytes.AsSpan(21, 12);
+        var tag = allBytes.AsSpan(33, 16);
+        var ciphertext = allBytes.AsSpan(49);
+
+        var passwordBytes = Encoding.UTF8.GetBytes(password);
+        byte[]? key = null;
+        var plainBytes = new byte[ciphertext.Length];
+        try
+        {
+            key = Rfc2898DeriveBytes.Pbkdf2(
+                passwordBytes,
+                salt,
+                iterations,
+                HashAlgorithmName.SHA256,
+                32);
+
+            using var aes = new AesGcm(key, 16);
+            aes.Decrypt(nonce, ciphertext, tag, plainBytes, magic);
+            File.WriteAllBytes(destZipPath, plainBytes);
+        }
+        catch (AuthenticationTagMismatchException ex)
+        {
+            throw new InvalidDataException("Incorrect backup password or corrupted archive.", ex);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(passwordBytes);
+            if (key is not null) CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(plainBytes);
+        }
     }
 
     public async Task ExportAsync(string zipPath, bool includeImages = true, CancellationToken ct = default)

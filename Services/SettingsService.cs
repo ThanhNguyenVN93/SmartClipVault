@@ -505,6 +505,9 @@ public sealed class SettingsService
         if (s.MaxHistoryItems < MinMaxHistoryItems)
             s.MaxHistoryItems = MinMaxHistoryItems;
 
+        if (s.MaxImageWidth < 0)
+            s.MaxImageWidth = 0;
+
         if (s.AutoLockMinutes < 0)
             s.AutoLockMinutes = 0;
 
@@ -512,6 +515,17 @@ public sealed class SettingsService
         s.Theme = string.IsNullOrWhiteSpace(s.Theme) ? "Dark" : s.Theme.Trim();
         s.QuickPasteHotkey = string.IsNullOrWhiteSpace(s.QuickPasteHotkey) ? "Ctrl+Shift+V" : s.QuickPasteHotkey.Trim();
         s.MainWindowHotkey = string.IsNullOrWhiteSpace(s.MainWindowHotkey) ? "Ctrl+Shift+M" : s.MainWindowHotkey.Trim();
+        s.OcrSnipHotkey = string.IsNullOrWhiteSpace(s.OcrSnipHotkey) ? "Ctrl+Shift+O" : s.OcrSnipHotkey.Trim();
+        s.PromptPaletteHotkey = string.IsNullOrWhiteSpace(s.PromptPaletteHotkey) ? "Ctrl+Shift+P" : s.PromptPaletteHotkey.Trim();
+        s.LocalAiModel = string.IsNullOrWhiteSpace(s.LocalAiModel) ? "qwen2.5:0.5b" : s.LocalAiModel.Trim();
+        s.DataDirectory = string.IsNullOrWhiteSpace(s.DataDirectory) ? null : s.DataDirectory.Trim();
+
+        var sourceTerms = s.CustomRedactTerms ?? [];
+        s.CustomRedactTerms = sourceTerms
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => t.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         if (string.IsNullOrWhiteSpace(s.PinHash))
             s.PinHash = null;
@@ -553,9 +567,12 @@ public sealed class SettingsService
         UiFontScale = s.UiFontScale,
         IncludeImagesInBackup = s.IncludeImagesInBackup,
         AutoBackupBeforeRestore = s.AutoBackupBeforeRestore,
+        AutoBackupEvery7Days = s.AutoBackupEvery7Days,
+        LastBackupUtc = s.LastBackupUtc,
         PlayToastSound = s.PlayToastSound,
         Language = s.Language,
         MaxHistoryItems = s.MaxHistoryItems,
+        MaxImageWidth = s.MaxImageWidth,
         EnableOcr = s.EnableOcr,
         AutoLockMinutes = s.AutoLockMinutes,
         Theme = s.Theme,
@@ -564,8 +581,17 @@ public sealed class SettingsService
         PinSalt = s.PinSalt,
         QuickPasteHotkey = s.QuickPasteHotkey,
         MainWindowHotkey = s.MainWindowHotkey,
+        OcrSnipHotkey = s.OcrSnipHotkey,
+        PromptPaletteHotkey = s.PromptPaletteHotkey,
+        LocalAiModel = s.LocalAiModel,
         AutoDeleteSensitiveClips = s.AutoDeleteSensitiveClips,
+        AutoClearClipboardSecrets = s.AutoClearClipboardSecrets,
+        BlurOnFocusLoss = s.BlurOnFocusLoss,
+        CleanTrackingUrlsFromBrowsers = s.CleanTrackingUrlsFromBrowsers,
+        TrimTerminalCaptures = s.TrimTerminalCaptures,
+        AutoDeduplicateHistory = s.AutoDeduplicateHistory,
         ManageWindowsClipboardHistory = s.ManageWindowsClipboardHistory,
+        CustomRedactTerms = s.CustomRedactTerms is null ? [] : new List<string>(s.CustomRedactTerms),
     };
 
     private const int PinPbkdf2Iterations = 600_000;
@@ -621,5 +647,33 @@ public sealed class SettingsService
             if (actual is not null) CryptographicOperations.ZeroMemory(actual);
             if (expected is not null) CryptographicOperations.ZeroMemory(expected);
         }
+    }
+
+    public string ExportSanitizedJson()
+    {
+        var copy = GetSnapshot();
+        copy.PinHash = null;
+        copy.PinSalt = null;
+        return JsonSerializer.Serialize(copy, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+    }
+
+    public AppSettings ImportFromJson(string json)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
+        var imported = JsonSerializer.Deserialize<AppSettings>(json, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        }) ?? throw new InvalidDataException("Invalid settings JSON.");
+
+        var current = GetSnapshot();
+        imported.PinHash = current.PinHash;
+        imported.PinSalt = current.PinSalt;
+        Normalize(imported);
+        Save(imported);
+        return imported;
     }
 }

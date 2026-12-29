@@ -11,6 +11,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using SmartClipVault.Data;
 using SmartClipVault.Models;
 using SmartClipVault.Services;
@@ -77,9 +78,6 @@ public partial class MainWindow : Window
     private static readonly SolidColorBrush ActiveFilterBrush = CreateFrozenBrush(0x26, 0x4F, 0x78);
     private static readonly SolidColorBrush InactiveFilterBrush = CreateFrozenBrush(0x2D, 0x2D, 0x30);
 
-    private static readonly Regex ClipPlaceholderRegex =
-        new(@"\{\{\s*clip\s*\}\}", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
     private static readonly Regex HexColorRegex =
         new(@"^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$", RegexOptions.Compiled);
 
@@ -93,6 +91,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _thumbnailCts;
     private bool _isClosed;
     private bool _isLocked;
+    private bool _welcomeDismissed;
 
     internal bool IsLocked => _isLocked;
     internal long? SelectedBoardId => (BoardListBox.SelectedItem as BoardItem)?.Id;
@@ -115,6 +114,10 @@ public partial class MainWindow : Window
         _db = db;
         if (Application.Current is App app)
         {
+            app.IncognitoChanged += OnAppIncognitoChanged;
+            UpdateIncognitoButton(app.IsIncognito);
+            Activated += OnMainWindowActivated;
+            Deactivated += OnMainWindowDeactivated;
             app.Localization.LanguageChanged -= OnLanguageChanged;
             app.Localization.LanguageChanged += OnLanguageChanged;
         }
@@ -138,6 +141,7 @@ public partial class MainWindow : Window
             var targetBoardId = selectBoardId ?? SelectedBoardId;
             await LoadClipsInternalAsync(SearchBox.Text, token).ConfigureAwait(true);
             await RefreshBoardsAsync(targetBoardId, token).ConfigureAwait(true);
+        await RefreshSavedPromptsAsync(cancellationToken: token).ConfigureAwait(true);
             if (BoardListBox.SelectedItem is BoardItem board)
                 await RefreshPinnedClipsAsync(board.Id).ConfigureAwait(true);
         }
@@ -160,8 +164,13 @@ public partial class MainWindow : Window
     {
         _isClosed = true;
 
+        Activated -= OnMainWindowActivated;
+        Deactivated -= OnMainWindowDeactivated;
         if (Application.Current is App app)
+        {
+            app.IncognitoChanged -= OnAppIncognitoChanged;
             app.Localization.LanguageChanged -= OnLanguageChanged;
+        }
 
         _lifetimeCts.Cancel();
         _lifetimeCts.Dispose();
@@ -196,6 +205,7 @@ public partial class MainWindow : Window
             var token = _lifetimeCts.Token;
             await LoadClipsInternalAsync(SearchBox.Text, token).ConfigureAwait(true);
             await RefreshBoardsAsync(selectBoardId: null, token).ConfigureAwait(true);
+        await RefreshSavedPromptsAsync(cancellationToken: token).ConfigureAwait(true);
             if (!token.IsCancellationRequested)
             {
                 if (BoardListBox.SelectedItem is null && BoardListBox.Items.Count > 0)
@@ -322,13 +332,79 @@ public partial class MainWindow : Window
             return;
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token, cancellationToken);
-        var clips = await _db.GetRecentClipsAsync(search, 100, linkedCts.Token).ConfigureAwait(true);
+        var isAdvanced = IsAdvancedSearchQuery(search);
+        var clips = await _db.GetRecentClipsAsync(isAdvanced ? null : search, isAdvanced ? 250 : 100, linkedCts.Token).ConfigureAwait(true);
         if (linkedCts.Token.IsCancellationRequested)
             return;
 
         _clips = clips;
         PruneThumbnailCache();
         ApplyClipFilter();
+    }
+
+    public static bool IsAdvancedSearchQuery(string? search)
+    {
+        if (string.IsNullOrWhiteSpace(search))
+            return false;
+        var s = search.Trim();
+        return s.StartsWith("app:", StringComparison.OrdinalIgnoreCase) ||
+               s.StartsWith("regex:", StringComparison.OrdinalIgnoreCase) ||
+               s.StartsWith("type:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool MatchesAdvancedSearch(ClipItem clip, string? search)
+        => MatchesAdvancedSearch(clip, search, precompiledRegex: null);
+
+    private static bool MatchesAdvancedSearch(ClipItem clip, string? search, Regex? precompiledRegex)
+    {
+        if (string.IsNullOrWhiteSpace(search))
+            return true;
+
+        var s = search.Trim();
+        if (s.StartsWith("app:", StringComparison.OrdinalIgnoreCase))
+        {
+            var appFilter = s[4..].Trim();
+            return !string.IsNullOrEmpty(appFilter) &&
+                   clip.SourceApp?.Contains(appFilter, StringComparison.OrdinalIgnoreCase) == true;
+        }
+
+        if (s.StartsWith("regex:", StringComparison.OrdinalIgnoreCase))
+        {
+            var pattern = s[6..];
+            if (string.IsNullOrEmpty(pattern) || clip.IsSensitive)
+                return false;
+            try
+            {
+                var rx = precompiledRegex ?? new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(200));
+                return (!string.IsNullOrEmpty(clip.TextContent) && rx.IsMatch(clip.TextContent)) ||
+                       (!string.IsNullOrEmpty(clip.OcrText) && rx.IsMatch(clip.OcrText));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        if (s.StartsWith("type:", StringComparison.OrdinalIgnoreCase))
+        {
+            var t = s[5..].Trim().ToLowerInvariant();
+            return t switch
+            {
+                "image" or "img" => clip.ContentType == ClipContentType.Image,
+                "text" => clip.ContentType == ClipContentType.Text,
+                "url" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && IsHttpUrl(clip.TextContent),
+                "json" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && IsValidJson(clip.TextContent),
+                "color" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && DevToolsService.TryConvertColor(clip.TextContent, out _, out _, out _),
+                "jwt" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && DevToolsService.TryDecodeJwt(clip.TextContent, out _, out _),
+                "timestamp" or "epoch" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && DevToolsService.TryParseUnixTimestamp(clip.TextContent, out _, out _),
+                "cron" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && DevToolsService.TryExplainCron(clip.TextContent, out _),
+                "cidr" or "ip" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && DevToolsService.TryInspectCidr(clip.TextContent, out _),
+                "curl" => clip.ContentType == ClipContentType.Text && !clip.IsSensitive && DevToolsService.IsCurlCommand(clip.TextContent),
+                _ => true
+            };
+        }
+
+        return true;
     }
 
     private void OnFilterAllClick(object sender, RoutedEventArgs e) => SetFilter(ClipFilterMode.All);
@@ -353,12 +429,47 @@ public partial class MainWindow : Window
         _thumbnailCts?.Dispose();
         _thumbnailCts = null;
 
+        var showWelcome = !_welcomeDismissed && _clips.Count == 0 && string.IsNullOrWhiteSpace(SearchBox?.Text);
+        if (WelcomeCard is not null)
+            WelcomeCard.Visibility = showWelcome ? Visibility.Visible : Visibility.Collapsed;
+
         IEnumerable<ClipItem> filtered = _currentFilter switch
         {
             ClipFilterMode.Text => _clips.Where(c => c.ContentType == ClipContentType.Text),
             ClipFilterMode.Images => _clips.Where(c => c.ContentType == ClipContentType.Image),
             _ => _clips
         };
+
+        if (IsAdvancedSearchQuery(SearchBox?.Text))
+        {
+            var q = SearchBox!.Text;
+            var trimmedQ = q.Trim();
+            Regex? compiledRegex = null;
+            if (trimmedQ.StartsWith("regex:", StringComparison.OrdinalIgnoreCase))
+            {
+                var pattern = trimmedQ[6..];
+                if (string.IsNullOrEmpty(pattern))
+                {
+                    filtered = Enumerable.Empty<ClipItem>();
+                }
+                else
+                {
+                    try
+                    {
+                        compiledRegex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(200));
+                        filtered = filtered.Where(c => MatchesAdvancedSearch(c, q, compiledRegex));
+                    }
+                    catch
+                    {
+                        filtered = Enumerable.Empty<ClipItem>();
+                    }
+                }
+            }
+            else
+            {
+                filtered = filtered.Where(c => MatchesAdvancedSearch(c, q));
+            }
+        }
 
         var rows = new List<ClipRow>();
         var pendingThumbnails = new List<(ClipRow Row, string Path)>();
@@ -367,7 +478,8 @@ public partial class MainWindow : Window
         {
             ImageSource? cachedThumbnail = null;
             string? normalizedImagePath = null;
-            if (clip.ContentType == ClipContentType.Image &&
+            if (!clip.IsSensitive &&
+                clip.ContentType == ClipContentType.Image &&
                 PasteHelper.TryNormalizeContainedImagePath(clip.ImagePath, out normalizedImagePath))
             {
                 _thumbnailCache.TryGetValue(normalizedImagePath, out cachedThumbnail);
@@ -492,6 +604,8 @@ public partial class MainWindow : Window
                 ? (TryGetResource("Type_Sensitive") ?? "Sensitive")
                 : (TryGetResource("Type_Text") ?? "Text")
         };
+        if (clip.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(clip.OcrText))
+            typeLabel = $"{typeLabel} · [OCR]";
         if (clip.IsStarred)
             typeLabel = $"★ {typeLabel}";
 
@@ -605,32 +719,393 @@ public partial class MainWindow : Window
 
         if (row.Clip.ContentType == ClipContentType.Image)
         {
-            OpenUrlButton.Visibility = Visibility.Collapsed;
-            FormatJsonButton.Visibility = Visibility.Collapsed;
-            PreviewPaneImage.Source = LoadFullPreviewImage(row.Clip.ImagePath) ?? row.Thumbnail;
-            PreviewPaneImage.Visibility = PreviewPaneImage.Source is not null ? Visibility.Visible : Visibility.Collapsed;
+            HideAllDevPreviewButtons();
+            if (row.Clip.IsSensitive)
+            {
+                PreviewPaneImage.Source = null;
+                PreviewPaneImage.Visibility = Visibility.Collapsed;
+                PreviewPaneText.Text = TryGetResource("Clip_SensitiveMasked") ?? "[Sensitive content hidden]";
+                PreviewPaneText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            var fullImg = LoadFullPreviewImage(row.Clip.ImagePath) ?? row.Thumbnail;
+            PreviewPaneImage.Source = fullImg;
+            PreviewPaneImage.Visibility = fullImg is not null ? Visibility.Visible : Visibility.Collapsed;
+            InspectImageButton.Visibility = fullImg is not null ? Visibility.Visible : Visibility.Collapsed;
+            CopyJpegButton.Visibility = fullImg is not null ? Visibility.Visible : Visibility.Collapsed;
+
+            if (fullImg is BitmapSource bs &&
+                PasteHelper.TryNormalizeContainedImagePath(row.Clip.ImagePath, out var normImgPath) &&
+                System.IO.File.Exists(normImgPath))
+            {
+                var kb = new System.IO.FileInfo(normImgPath).Length / 1024.0;
+                DevInfoText.Text = $"{bs.PixelWidth}×{bs.PixelHeight} px · {kb:F1} KB";
+                DevInfoBanner.Visibility = Visibility.Visible;
+            }
+
             var ocr = row.Clip.OcrText;
             PreviewPaneText.Text = string.IsNullOrWhiteSpace(ocr) ? string.Empty : ocr;
             PreviewPaneText.Visibility = string.IsNullOrWhiteSpace(ocr) ? Visibility.Collapsed : Visibility.Visible;
+            var hasOcr = !string.IsNullOrWhiteSpace(ocr);
+            CopyOcrButton.Visibility = hasOcr ? Visibility.Visible : Visibility.Collapsed;
+            JoinOcrButton.Visibility = hasOcr ? Visibility.Visible : Visibility.Collapsed;
         }
         else
         {
             PreviewPaneImage.Source = null;
             PreviewPaneImage.Visibility = Visibility.Collapsed;
+            HideAllDevPreviewButtons();
+
             if (!row.Clip.IsSensitive && row.Clip.ContentType == ClipContentType.Text)
             {
-                OpenUrlButton.Visibility = IsHttpUrl(row.Clip.TextContent) ? Visibility.Visible : Visibility.Collapsed;
-                FormatJsonButton.Visibility = IsValidJson(row.Clip.TextContent) ? Visibility.Visible : Visibility.Collapsed;
+                var txt = row.Clip.TextContent;
+                OpenUrlButton.Visibility = IsHttpUrl(txt) ? Visibility.Visible : Visibility.Collapsed;
+                CleanUrlButton.Visibility = DevToolsService.TryCleanTrackingUrl(txt, out _) ? Visibility.Visible : Visibility.Collapsed;
+                FormatJsonButton.Visibility = IsValidJson(txt) ? Visibility.Visible : Visibility.Collapsed;
+
+                if (DevToolsService.TryDecodeJwt(txt, out _, out var jwtExp))
+                {
+                    DecodeJwtButton.Visibility = Visibility.Visible;
+                    if (!string.IsNullOrEmpty(jwtExp))
+                    {
+                        DevInfoText.Text = $"JWT: {jwtExp}";
+                        DevInfoBanner.Visibility = Visibility.Visible;
+                    }
+                }
+                else if (DevToolsService.TryParseUnixTimestamp(txt, out var localDt, out var iso))
+                {
+                    CopyIsoTimeButton.Visibility = Visibility.Visible;
+                    DevInfoText.Text = $"Local: {localDt:yyyy-MM-dd HH:mm:ss}\nUTC: {iso}";
+                    DevInfoBanner.Visibility = Visibility.Visible;
+                }
+                else if (DevToolsService.IsLocalWindowsPath(txt))
+                {
+                    OpenPathButton.Visibility = Visibility.Visible;
+                    CopyWslPathButton.Visibility = Visibility.Visible;
+                }
+                else if (DevToolsService.TryConvertColor(txt, out var hex, out var rgb, out var hsl))
+                {
+                    CopyColorAltButton.Visibility = Visibility.Visible;
+                    DevInfoText.Text = $"{hex}\n{rgb}\n{hsl}";
+                    DevInfoBanner.Visibility = Visibility.Visible;
+                }
+                else if (DevToolsService.TryInspectCidr(txt, out var cidrInfo))
+                {
+                    DevInfoText.Text = cidrInfo;
+                    DevInfoBanner.Visibility = Visibility.Visible;
+                }
+                else if (DevToolsService.TryExplainCron(txt, out var cronInfo))
+                {
+                    DevInfoText.Text = $"Cron: {cronInfo}";
+                    DevInfoBanner.Visibility = Visibility.Visible;
+                }
+                else if (DevToolsService.IsCurlCommand(txt))
+                {
+                    CurlToFetchButton.Visibility = Visibility.Visible;
+                    CurlToCSharpButton.Visibility = Visibility.Visible;
+                }
             }
-            else
-            {
-                OpenUrlButton.Visibility = Visibility.Collapsed;
-                FormatJsonButton.Visibility = Visibility.Collapsed;
-            }
+
             PreviewPaneText.Text = row.Clip.IsSensitive
                 ? (TryGetResource("Clip_SensitiveMasked") ?? "[Sensitive content hidden]")
                 : (row.Clip.TextContent ?? string.Empty);
             PreviewPaneText.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void HideAllDevPreviewButtons()
+    {
+        OpenUrlButton.Visibility = Visibility.Collapsed;
+        CleanUrlButton.Visibility = Visibility.Collapsed;
+        FormatJsonButton.Visibility = Visibility.Collapsed;
+        DecodeJwtButton.Visibility = Visibility.Collapsed;
+        CopyIsoTimeButton.Visibility = Visibility.Collapsed;
+        OpenPathButton.Visibility = Visibility.Collapsed;
+        CopyWslPathButton.Visibility = Visibility.Collapsed;
+        CopyColorAltButton.Visibility = Visibility.Collapsed;
+        CurlToFetchButton.Visibility = Visibility.Collapsed;
+        CurlToCSharpButton.Visibility = Visibility.Collapsed;
+        CopyOcrButton.Visibility = Visibility.Collapsed;
+        JoinOcrButton.Visibility = Visibility.Collapsed;
+        InspectImageButton.Visibility = Visibility.Collapsed;
+        CopyJpegButton.Visibility = Visibility.Collapsed;
+        DevInfoBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnPreviewImageMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2)
+            OnInspectImageClick(sender, e);
+    }
+
+    private async void OnInspectImageClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive || row.Clip.ContentType != ClipContentType.Image)
+            return;
+
+        System.Windows.Media.Imaging.BitmapImage? img;
+        try
+        {
+            img = await PasteHelper.TryLoadClipboardImageAsync(row.Clip.ImagePath, _lifetimeCts.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (img is not null)
+        {
+            var meta = DevInfoBanner.Visibility == Visibility.Visible ? DevInfoText.Text : null;
+            new Views.ImageLightboxWindow(img, meta, editedBmp => SaveEditedImageToVault(editedBmp))
+            {
+                Owner = this
+            }.ShowDialog();
+        }
+    }
+
+    private void SaveEditedImageToVault(BitmapSource editedBmp)
+    {
+        if (_db is null)
+            return;
+
+        try
+        {
+            System.IO.Directory.CreateDirectory(ClipboardMonitorService.ImageDirectory);
+            var fileName = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}_{Guid.NewGuid():N}.png";
+            var filePath = System.IO.Path.Combine(ClipboardMonitorService.ImageDirectory, fileName);
+
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(editedBmp));
+            using (var fs = new System.IO.FileStream(filePath, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write, System.IO.FileShare.None))
+                encoder.Save(fs);
+
+            PasteHelper.ProtectImageFileInPlace(filePath);
+
+            var item = new ClipItem
+            {
+                ContentType = ClipContentType.Image,
+                ImagePath = filePath,
+                CreatedAt = DateTime.UtcNow
+            };
+            item.Id = _db.InsertClip(item);
+            if (Application.Current is App app)
+                app.EnqueueOcr(item);
+            _ = RefreshClipsAsync(SearchBox.Text, _lifetimeCts.Token);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Failed to save edited image: {ex}");
+        }
+    }
+
+    private void OnExportImageOcrClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked)
+            return;
+
+        var imageClips = ClipListBox.SelectedItems
+            .OfType<ClipRow>()
+            .Select(r => r.Clip)
+            .Where(c => !c.IsSensitive && c.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(c.ImagePath))
+            .ToList();
+
+        if (imageClips.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("Select 1 or more non-sensitive image clips to export.");
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "Self-contained HTML (*.html)|*.html|Markdown (*.md)|*.md",
+            FileName = $"smartclipvault-images-{DateTime.Now:yyyyMMdd-HHmm}.html"
+        };
+        if (dlg.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            if (dlg.FileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                StorageService.ExportImagesToMarkdownFile(imageClips, dlg.FileName);
+            else
+                StorageService.ExportImagesToHtmlFile(imageClips, dlg.FileName, ClipboardMonitorService.ImageDirectory);
+
+            Views.ToastWindow.ShowToast($"Exported {imageClips.Count} image(s) with OCR!");
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Failed to export images: {ex}");
+            Views.ToastWindow.ShowToast("Failed to export images.");
+        }
+    }
+
+    private async void OnCopyJpegClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive || row.Clip.ContentType != ClipContentType.Image)
+            return;
+
+        System.Windows.Media.Imaging.BitmapImage? img;
+        try
+        {
+            img = await PasteHelper.TryLoadClipboardImageAsync(row.Clip.ImagePath, _lifetimeCts.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (img is null)
+            return;
+
+        try
+        {
+            var encoder = new JpegBitmapEncoder { QualityLevel = 85 };
+            encoder.Frames.Add(BitmapFrame.Create(img));
+            using var ms = new System.IO.MemoryStream();
+            encoder.Save(ms);
+            var kb = ms.Length / 1024.0;
+            ms.Position = 0;
+
+            var jpegBmp = new BitmapImage();
+            jpegBmp.BeginInit();
+            jpegBmp.CacheOption = BitmapCacheOption.OnLoad;
+            jpegBmp.StreamSource = ms;
+            jpegBmp.EndInit();
+            jpegBmp.Freeze();
+
+            if (PasteHelper.TrySetClipboardImage(jpegBmp))
+                Views.ToastWindow.ShowToast($"Copied JPEG-compressed image (~{kb:F1} KB)!");
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Failed to encode JPEG clipboard image: {ex}");
+            Views.ToastWindow.ShowToast("Failed to copy JPEG image.");
+        }
+    }
+
+    private void OnCopyOcrClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive || string.IsNullOrWhiteSpace(row.Clip.OcrText))
+            return;
+        if (PasteHelper.TrySetClipboardText(row.Clip.OcrText))
+            Views.ToastWindow.ShowToast("Copied OCR text!");
+    }
+
+    private void OnJoinOcrClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive || string.IsNullOrWhiteSpace(row.Clip.OcrText))
+            return;
+        var joined = OcrService.JoinOcrLines(row.Clip.OcrText);
+        PreviewPaneText.Text = joined;
+        if (PasteHelper.TrySetClipboardText(joined))
+            Views.ToastWindow.ShowToast("Copied joined OCR text!");
+    }
+
+    private void OnCurlToFetchClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.TryConvertCurlToFetch(row.Clip.TextContent, out var code))
+        {
+            PreviewPaneText.Text = code;
+            if (PasteHelper.TrySetClipboardText(code))
+                Views.ToastWindow.ShowToast("Copied fetch() snippet!");
+        }
+    }
+
+    private void OnCurlToCSharpClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.TryConvertCurlToCSharp(row.Clip.TextContent, out var code))
+        {
+            PreviewPaneText.Text = code;
+            if (PasteHelper.TrySetClipboardText(code))
+                Views.ToastWindow.ShowToast("Copied C# HttpClient snippet!");
+        }
+    }
+
+    private void OnCleanUrlClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.TryCleanTrackingUrl(row.Clip.TextContent, out var cleaned) &&
+            PasteHelper.TrySetClipboardText(cleaned))
+        {
+            PreviewPaneText.Text = cleaned;
+            Views.ToastWindow.ShowToast("Copied cleaned URL!");
+        }
+    }
+
+    private void OnDecodeJwtClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.TryDecodeJwt(row.Clip.TextContent, out var decoded, out _))
+        {
+            PreviewPaneText.Text = decoded;
+            if (PasteHelper.TrySetClipboardText(decoded))
+                Views.ToastWindow.ShowToast("Decoded JWT copied!");
+        }
+    }
+
+    private void OnCopyIsoTimeClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.TryParseUnixTimestamp(row.Clip.TextContent, out _, out var iso) &&
+            PasteHelper.TrySetClipboardText(iso))
+        {
+            Views.ToastWindow.ShowToast($"Copied {iso}");
+        }
+    }
+
+    private void OnOpenPathClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.IsLocalWindowsPath(row.Clip.TextContent))
+        {
+            var path = row.Clip.TextContent!.Trim().Trim('"');
+            try
+            {
+                var psi = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+                if (System.IO.Directory.Exists(path))
+                    psi.ArgumentList.Add(path);
+                else
+                    psi.ArgumentList.Add($"/select,{path}");
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"Failed to open path: {ex.Message}");
+                Views.ToastWindow.ShowToast("Could not open path in Explorer.");
+            }
+        }
+    }
+
+    private void OnCopyWslPathClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (!string.IsNullOrWhiteSpace(row.Clip.TextContent))
+        {
+            var wsl = DevToolsService.ToWslPath(row.Clip.TextContent);
+            if (PasteHelper.TrySetClipboardText(wsl))
+                Views.ToastWindow.ShowToast($"Copied {wsl}");
+        }
+    }
+
+    private void OnCopyColorAltClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+        if (DevToolsService.TryConvertColor(row.Clip.TextContent, out var hex, out var rgb, out var hsl))
+        {
+            var outText = row.Clip.TextContent!.Trim().StartsWith('#') ? rgb : hex;
+            if (PasteHelper.TrySetClipboardText($"{outText} | {hsl}"))
+                Views.ToastWindow.ShowToast($"Copied {outText}");
         }
     }
 
@@ -662,7 +1137,8 @@ public partial class MainWindow : Window
 
     private void OnSeqQueueAddClick(object sender, RoutedEventArgs e)
     {
-        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive ||
+            row.Clip.ContentType != ClipContentType.Text || string.IsNullOrEmpty(row.Clip.TextContent))
             return;
         (Application.Current as App)?.EnqueueSequentialClip(row.Clip);
     }
@@ -673,7 +1149,15 @@ public partial class MainWindow : Window
             return;
         if (!string.IsNullOrEmpty(row.Clip.TextContent))
         {
-            var expanded = PlaceholderService.Expand(row.Clip.TextContent);
+            var latestText = _clips
+                .FirstOrDefault(c => c.ContentType == ClipContentType.Text &&
+                                     !c.IsSensitive &&
+                                     !string.IsNullOrEmpty(c.TextContent) &&
+                                     c.Id != row.Clip.Id)
+                ?.TextContent;
+            var expanded = Views.PromptVariablesWindow.PromptAndExpand(this, row.Clip.TextContent, latestText);
+            if (expanded is null)
+                return;
             if (PasteHelper.TrySetClipboardText(expanded))
                 Views.ToastWindow.ShowToast("Copied plain text!");
         }
@@ -703,8 +1187,16 @@ public partial class MainWindow : Window
             return;
         if (IsHttpUrl(row.Clip.TextContent))
         {
-            var uri = new Uri(row.Clip.TextContent!.Trim(), UriKind.Absolute);
-            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            try
+            {
+                var uri = new Uri(row.Clip.TextContent!.Trim(), UriKind.Absolute);
+                Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"Failed to open URL: {ex.Message}");
+                Views.ToastWindow.ShowToast("Could not open URL.");
+            }
         }
     }
 
@@ -784,6 +1276,49 @@ public partial class MainWindow : Window
             _pinnedCts?.Dispose();
             _pinnedCts = null;
             PinnedClipListBox.ItemsSource = null;
+        }
+    }
+
+    private void OnMainWindowActivated(object? sender, EventArgs e)
+    {
+        PrivacyOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnMainWindowDeactivated(object? sender, EventArgs e)
+    {
+        if (_isLocked || OwnedWindows.Count > 0)
+            return;
+
+        if (Application.Current is App app && app.ShouldBlurOnFocusLoss())
+            PrivacyOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void OnPrivacyOverlayClick(object sender, MouseButtonEventArgs e)
+    {
+        Activate();
+        PrivacyOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnAppIncognitoChanged(object? sender, bool isIncognito)
+        => Dispatcher.BeginInvoke(() => UpdateIncognitoButton(isIncognito));
+
+    private void UpdateIncognitoButton(bool isIncognito)
+    {
+        IncognitoButton.Content = isIncognito ? "🕶 PAUSED (15m)" : "🕶 Incognito";
+        IncognitoButton.Background = isIncognito
+            ? CreateFrozenBrush(0x8E, 0x2D, 0x2D)
+            : InactiveFilterBrush;
+    }
+
+    private void OnIncognitoClick(object sender, RoutedEventArgs e)
+    {
+        if (Application.Current is App app)
+        {
+            var next = !app.IsIncognito;
+            app.SetIncognito(next, 15);
+            Views.ToastWindow.ShowToast(next
+                ? "Incognito ON: capture paused for 15m."
+                : "Incognito OFF: capture resumed.");
         }
     }
 
@@ -917,6 +1452,447 @@ public partial class MainWindow : Window
         }
     }
 
+    private static readonly (string Title, string Content)[] BuiltInPromptPresets =
+    [
+        ("Summarize", "Summarize the following in {{select:Format=3 bullet points|1 short paragraph|executive summary}} ({{select:Language=Vietnamese|English}}):\n\n{{clip}}"),
+        ("Translate", "Translate the following to {{select:Target Language=Vietnamese|English|Japanese}} with a {{select:Tone=Natural|Formal|Concise}} tone:\n\n{{clip}}"),
+        ("Code Review", "Review this {{input:Language=C#}} code for bugs, security issues, and performance. Focus on {{input:Focus=correctness & edge cases}}:\n\n{{clip}}"),
+        ("Rewrite / Email", "Rewrite the text below to be {{select:Tone=Professional|Friendly|Direct}} for {{input:Audience=a coworker}}:\n\n{{clip}}")
+    ];
+
+    private async Task RefreshSavedPromptsAsync(long? selectPromptId = null, CancellationToken cancellationToken = default)
+    {
+        var saved = _db is not null
+            ? await _db.GetSavedPromptsAsync(cancellationToken).ConfigureAwait(true)
+            : new List<SavedPrompt>();
+
+        if (cancellationToken.IsCancellationRequested)
+            return;
+
+        TemplatePresetCombo.Items.Clear();
+        ComboBoxItem? toSelect = null;
+
+        foreach (var p in saved)
+        {
+            var pinPrefix = p.IsPinned ? "📌 " : "★ ";
+            var triggerSuffix = string.IsNullOrWhiteSpace(p.Trigger) ? string.Empty : $" [{p.Trigger}]";
+            var tagsSuffix = string.IsNullOrWhiteSpace(p.Tags) ? string.Empty : $" {p.Tags}";
+            var item = new ComboBoxItem
+            {
+                Content = $"{pinPrefix}{p.Title}{triggerSuffix}{tagsSuffix}",
+                Tag = p
+            };
+            TemplatePresetCombo.Items.Add(item);
+            if (selectPromptId is long id && p.Id == id)
+                toSelect = item;
+        }
+
+        if (saved.Count > 0)
+            TemplatePresetCombo.Items.Add(new Separator());
+
+        foreach (var (title, content) in BuiltInPromptPresets)
+        {
+            TemplatePresetCombo.Items.Add(new ComboBoxItem
+            {
+                Content = title,
+                Tag = content
+            });
+        }
+
+        if (toSelect is not null)
+            TemplatePresetCombo.SelectedItem = toSelect;
+        else
+        {
+            DeletePromptButton.Visibility = Visibility.Collapsed;
+            PromptHistoryButton.Visibility = Visibility.Collapsed;
+            PinPromptButton.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnTemplatePresetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (TemplatePresetCombo.SelectedItem is ComboBoxItem item)
+        {
+            if (item.Tag is SavedPrompt saved)
+            {
+                TemplateBox.Text = saved.Content;
+                DeletePromptButton.Visibility = Visibility.Visible;
+                PromptHistoryButton.Visibility = Visibility.Visible;
+                PinPromptButton.Visibility = Visibility.Visible;
+                return;
+            }
+            if (item.Tag is string preset)
+            {
+                TemplateBox.Text = preset;
+            }
+        }
+        DeletePromptButton.Visibility = Visibility.Collapsed;
+        PromptHistoryButton.Visibility = Visibility.Collapsed;
+        PinPromptButton.Visibility = Visibility.Collapsed;
+    }
+
+    private async void OnTogglePinSavedPromptClick(object sender, RoutedEventArgs e)
+    {
+        if (_db is null ||
+            TemplatePresetCombo.SelectedItem is not ComboBoxItem item ||
+            item.Tag is not SavedPrompt saved)
+        {
+            return;
+        }
+
+        var nextPinned = !saved.IsPinned;
+        await _db.SetSavedPromptPinnedAsync(saved.Id, nextPinned, _lifetimeCts.Token).ConfigureAwait(true);
+        await RefreshSavedPromptsAsync(saved.Id, _lifetimeCts.Token).ConfigureAwait(true);
+        Views.ToastWindow.ShowToast(nextPinned ? $"Pinned '{saved.Title}'" : $"Unpinned '{saved.Title}'");
+    }
+
+    private async void OnPromptHistoryClick(object sender, RoutedEventArgs e)
+    {
+        if (_db is null ||
+            TemplatePresetCombo.SelectedItem is not ComboBoxItem item ||
+            item.Tag is not SavedPrompt saved)
+        {
+            return;
+        }
+
+        var versions = await _db.GetPromptVersionsAsync(saved.Id, _lifetimeCts.Token).ConfigureAwait(true);
+        if (versions.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("No previous versions saved yet.");
+            return;
+        }
+
+        var picker = new Window
+        {
+            Title = $"Version History — {saved.Title}",
+            Width = 480,
+            Height = 320,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x1E)),
+            Foreground = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD4))
+        };
+
+        var root = new DockPanel { Margin = new Thickness(12) };
+        var restoreBtn = new Button
+        {
+            Content = "Restore Selected",
+            Style = (Style)FindResource("DarkButton"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 8, 0, 0),
+            IsDefault = true
+        };
+        DockPanel.SetDock(restoreBtn, Dock.Bottom);
+        root.Children.Add(restoreBtn);
+
+        var list = new ListBox
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x25, 0x25, 0x26)),
+            Foreground = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD4)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3A))
+        };
+        foreach (var v in versions)
+        {
+            var preview = v.Content.ReplaceLineEndings(" ").Trim();
+            if (preview.Length > 70) preview = preview[..67] + "...";
+            list.Items.Add(new ListBoxItem
+            {
+                Content = $"[{v.SavedAt.ToLocalTime():MM-dd HH:mm}]  {preview}",
+                Tag = v
+            });
+        }
+        if (list.Items.Count > 0)
+            list.SelectedIndex = 0;
+
+        restoreBtn.Click += (_, _) => picker.DialogResult = true;
+        list.MouseDoubleClick += (_, _) => picker.DialogResult = true;
+        root.Children.Add(list);
+        picker.Content = root;
+
+        if (picker.ShowDialog() == true &&
+            list.SelectedItem is ListBoxItem { Tag: SavedPromptVersion chosen })
+        {
+            if (await _db.RestorePromptVersionAsync(saved.Id, chosen.Id, _lifetimeCts.Token).ConfigureAwait(true))
+            {
+                await RefreshSavedPromptsAsync(saved.Id, _lifetimeCts.Token).ConfigureAwait(true);
+                TemplateBox.Text = chosen.Content;
+                Views.ToastWindow.ShowToast("Restored prompt version.");
+            }
+        }
+    }
+
+    private static readonly string[] AutocompleteTokens =
+    [
+        "{{clip}}",
+        "{{clip:1}}",
+        "{{clip:2}}",
+        "{{starred}}",
+        "{{clip|redact}}",
+        "{{clip|trim}}",
+        "{{clip|lines:20}}",
+        "{{clip|json_pretty}}",
+        "{{clip|codeblock:csharp}}",
+        "{{clip|line_numbers}}",
+        "{{clip|quote}}",
+        "{{last_output}}",
+        "{{input:Name=Default}}",
+        "{{input!:RequiredName}}",
+        "{{multiline:Details}}",
+        "{{select:Tone=Formal|Casual|Concise}}",
+        "{{#if clip}}...{{/if}}",
+        "{{include:PromptName}}",
+        "{{board:BoardName}}",
+        "{{date}}",
+        "{{time}}",
+        "{{datetime}}",
+        "{{uuid}}"
+    ];
+
+    private int _autocompleteStartIndex = -1;
+
+    private void OnTemplateBoxTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsLoaded)
+            return;
+
+        var caret = TemplateBox.CaretIndex;
+        var text = TemplateBox.Text;
+        if (caret < 2 || caret > text.Length)
+        {
+            TemplateAutocompletePopup.IsOpen = false;
+            return;
+        }
+
+        var openIdx = text.LastIndexOf("{{", caret - 1, StringComparison.Ordinal);
+        if (openIdx < 0)
+        {
+            TemplateAutocompletePopup.IsOpen = false;
+            return;
+        }
+
+        var closeIdx = text.IndexOf("}}", openIdx, StringComparison.Ordinal);
+        if (closeIdx >= 0 && closeIdx < caret)
+        {
+            TemplateAutocompletePopup.IsOpen = false;
+            return;
+        }
+
+        var prefix = text[openIdx..caret];
+        if (prefix.Contains('\n') || prefix.Contains('\r'))
+        {
+            TemplateAutocompletePopup.IsOpen = false;
+            return;
+        }
+
+        var matches = AutocompleteTokens
+            .Where(t => t.Contains(prefix, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (matches.Count == 0)
+        {
+            TemplateAutocompletePopup.IsOpen = false;
+            return;
+        }
+
+        _autocompleteStartIndex = openIdx;
+        TemplateAutocompleteList.ItemsSource = matches;
+        TemplateAutocompleteList.SelectedIndex = 0;
+        TemplateAutocompletePopup.IsOpen = true;
+    }
+
+    private void OnTemplateBoxPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!TemplateAutocompletePopup.IsOpen)
+            return;
+
+        if (e.Key == Key.Down)
+        {
+            e.Handled = true;
+            if (TemplateAutocompleteList.SelectedIndex < TemplateAutocompleteList.Items.Count - 1)
+                TemplateAutocompleteList.SelectedIndex++;
+        }
+        else if (e.Key == Key.Up)
+        {
+            e.Handled = true;
+            if (TemplateAutocompleteList.SelectedIndex > 0)
+                TemplateAutocompleteList.SelectedIndex--;
+        }
+        else if (e.Key == Key.Tab || e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            CommitAutocompleteSelection();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            TemplateAutocompletePopup.IsOpen = false;
+        }
+    }
+
+    private void OnAutocompleteListPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter || e.Key == Key.Tab)
+        {
+            e.Handled = true;
+            CommitAutocompleteSelection();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            TemplateAutocompletePopup.IsOpen = false;
+            TemplateBox.Focus();
+        }
+    }
+
+    private void OnAutocompleteDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        CommitAutocompleteSelection();
+    }
+
+    private void CommitAutocompleteSelection()
+    {
+        if (TemplateAutocompleteList.SelectedItem is not string token || _autocompleteStartIndex < 0)
+        {
+            TemplateAutocompletePopup.IsOpen = false;
+            return;
+        }
+
+        var caret = TemplateBox.CaretIndex;
+        var text = TemplateBox.Text;
+        if (_autocompleteStartIndex <= caret && caret <= text.Length)
+        {
+            TemplateBox.Text = text[.._autocompleteStartIndex] + token + text[caret..];
+            TemplateBox.CaretIndex = _autocompleteStartIndex + token.Length;
+        }
+
+        TemplateAutocompletePopup.IsOpen = false;
+        TemplateBox.Focus();
+    }
+
+    private async void OnSavePromptClick(object sender, RoutedEventArgs e)
+    {
+        if (_db is null)
+            return;
+
+        var content = TemplateBox.Text;
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            MessageBox.Show(this,
+                TryGetResource("Dlg_TemplateEmpty") ?? "Template is empty.",
+                "SmartClipVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var name = PromptInput(
+            TryGetResource("Dlg_SavePromptLabel") ?? "Prompt name:",
+            TryGetResource("Dlg_SavePromptTitle") ?? "Save Prompt",
+            this);
+        if (string.IsNullOrWhiteSpace(name))
+            return;
+
+        var trigger = PromptInput(
+            TryGetResource("Dlg_SavePromptTriggerLabel") ?? "Quick trigger (optional, e.g. /rev):",
+            TryGetResource("Dlg_SavePromptTitle") ?? "Save Prompt",
+            this);
+
+        var tags = PromptInput(
+            TryGetResource("Dlg_SavePromptTagsLabel") ?? "Tags (optional, e.g. #code #review):",
+            TryGetResource("Dlg_SavePromptTitle") ?? "Save Prompt",
+            this);
+
+        var saved = await _db.SavePromptAsync(name, content, trigger, tags, cancellationToken: _lifetimeCts.Token).ConfigureAwait(true);
+        await RefreshSavedPromptsAsync(saved.Id, _lifetimeCts.Token).ConfigureAwait(true);
+        Views.ToastWindow.ShowToast($"Saved prompt: {saved.Title}");
+    }
+
+    private async void OnExportPromptsClick(object sender, RoutedEventArgs e)
+    {
+        if (_db is null)
+            return;
+
+        var saved = await _db.GetSavedPromptsAsync(_lifetimeCts.Token).ConfigureAwait(true);
+        if (saved.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("No saved prompts to export.");
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "JSON Files (*.json)|*.json|Markdown Files (*.md)|*.md",
+            FileName = $"smartclipvault-prompts-{DateTime.Now:yyyyMMdd}.json"
+        };
+        if (dlg.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            if (dlg.FileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                PromptLibraryService.ExportToMarkdownFile(dlg.FileName, saved);
+            else
+                PromptLibraryService.ExportToFile(dlg.FileName, saved);
+
+            Views.ToastWindow.ShowToast($"Exported {saved.Count} prompt(s).");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "SmartClipVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void OnPromptManagerClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || _db is null)
+            return;
+
+        var mgr = new Views.PromptManagerWindow(_db) { Owner = this };
+        mgr.ShowDialog();
+        if (mgr.Changed)
+            await RefreshSavedPromptsAsync(cancellationToken: _lifetimeCts.Token).ConfigureAwait(true);
+    }
+
+    private async void OnImportPromptsClick(object sender, RoutedEventArgs e)
+    {
+        if (_db is null)
+            return;
+
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "Prompt Files (*.json;*.md)|*.json;*.md|JSON Files (*.json)|*.json|Markdown Files (*.md)|*.md"
+        };
+        if (dlg.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            var imported = dlg.FileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                ? PromptLibraryService.ImportFromMarkdownFile(dlg.FileName)
+                : PromptLibraryService.ImportFromFile(dlg.FileName);
+            foreach (var p in imported)
+                await _db.SavePromptAsync(p.Title, p.Content, p.Trigger, p.Tags, p.IsPinned, _lifetimeCts.Token).ConfigureAwait(true);
+
+            await RefreshSavedPromptsAsync(cancellationToken: _lifetimeCts.Token).ConfigureAwait(true);
+            Views.ToastWindow.ShowToast($"Imported {imported.Count} prompt(s).");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "SmartClipVault", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async void OnDeleteSavedPromptClick(object sender, RoutedEventArgs e)
+    {
+        if (_db is null ||
+            TemplatePresetCombo.SelectedItem is not ComboBoxItem item ||
+            item.Tag is not SavedPrompt saved)
+        {
+            return;
+        }
+
+        await _db.DeleteSavedPromptAsync(saved.Id, _lifetimeCts.Token).ConfigureAwait(true);
+        await RefreshSavedPromptsAsync(cancellationToken: _lifetimeCts.Token).ConfigureAwait(true);
+    }
+
     private async void OnRunTemplateClick(object sender, RoutedEventArgs e)
     {
         var template = TemplateBox.Text;
@@ -930,8 +1906,13 @@ public partial class MainWindow : Window
 
         try
         {
+            Func<string, string?>? includeResolver = _db is null ? null : _db.ResolveSavedPromptContent;
+            Func<string, string?>? boardResolver = _db is null ? null : _db.ResolveBoardContextText;
+            Func<int, string?>? indexedClipResolver = _db is null ? null : _db.ResolveClipAtIndex;
+            Func<string?>? starredResolver = _db is null ? null : _db.ResolveStarredClipsText;
+
             string? latestText = null;
-            if (ClipPlaceholderRegex.IsMatch(template))
+            if (PlaceholderService.RequiresClip(template, includeResolver))
             {
                 var recent = _db is not null
                     ? await _db.GetRecentClipsAsync(null, 50, _lifetimeCts.Token).ConfigureAwait(true)
@@ -952,9 +1933,15 @@ public partial class MainWindow : Window
                 }
             }
 
-            var result = latestText is null
-                ? template
-                : ClipPlaceholderRegex.Replace(template, _ => latestText);
+            var warnings = PlaceholderService.ValidateTemplate(template, includeResolver, boardResolver);
+            if (warnings.Count > 0 && !PlaceholderService.HasInteractiveVariables(template, includeResolver))
+                Views.ToastWindow.ShowToast(warnings[0]);
+
+            var result = Views.PromptVariablesWindow.PromptAndExpand(
+                this, template, latestText, out var chainRequested,
+                includeResolver, boardResolver, indexedClipResolver, starredResolver);
+            if (result is null)
+                return;
 
             if (string.IsNullOrEmpty(result))
             {
@@ -966,6 +1953,20 @@ public partial class MainWindow : Window
 
             if (PasteHelper.TrySetClipboardText(result))
             {
+                PlaceholderService.SetLastOutput(result);
+                if (_db is not null &&
+                    TemplatePresetCombo.SelectedItem is ComboBoxItem selItem &&
+                    selItem.Tag is SavedPrompt usedPrompt)
+                {
+                    await _db.IncrementSavedPromptUseCountAsync(usedPrompt.Id, _lifetimeCts.Token).ConfigureAwait(true);
+                }
+
+                if (chainRequested)
+                {
+                    await RunChainedNextPromptAsync().ConfigureAwait(true);
+                    return;
+                }
+
                 MessageBox.Show(this,
                     TryGetResource("Dlg_TemplateCopied") ?? "Template applied and copied to clipboard.",
                     "SmartClipVault", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -986,11 +1987,150 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void OnAskLocalAiClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked)
+            return;
+
+        var template = TemplateBox.Text;
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            Views.ToastWindow.ShowToast("Template is empty.");
+            return;
+        }
+
+        Func<string, string?>? includeResolver = _db is null ? null : _db.ResolveSavedPromptContent;
+        Func<string, string?>? boardResolver = _db is null ? null : _db.ResolveBoardContextText;
+        Func<int, string?>? indexedClipResolver = _db is null ? null : _db.ResolveClipAtIndex;
+        Func<string?>? starredResolver = _db is null ? null : _db.ResolveStarredClipsText;
+
+        string? latestText = null;
+        if (PlaceholderService.RequiresClip(template, includeResolver))
+        {
+            var recent = _db is not null
+                ? await _db.GetRecentClipsAsync(null, 50, _lifetimeCts.Token).ConfigureAwait(true)
+                : _clips;
+
+            latestText = recent
+                .FirstOrDefault(c => c.ContentType == ClipContentType.Text &&
+                                     !c.IsSensitive &&
+                                     !string.IsNullOrEmpty(c.TextContent))
+                ?.TextContent;
+        }
+
+        var expanded = Views.PromptVariablesWindow.PromptAndExpand(
+            this, template, latestText, out _,
+            includeResolver, boardResolver, indexedClipResolver, starredResolver);
+
+        if (string.IsNullOrWhiteSpace(expanded))
+            return;
+
+        (Application.Current as App)?.ShowLocalAiWindow(this, expanded);
+    }
+
+    private void OnContextAskLocalAiClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+
+        var raw = !string.IsNullOrWhiteSpace(row.Clip.TextContent)
+            ? row.Clip.TextContent
+            : row.Clip.OcrText;
+        if (string.IsNullOrWhiteSpace(raw))
+            return;
+
+        var safeText = SecretDetector.Redact(raw);
+        var mode = (sender as MenuItem)?.Tag as string;
+        var prompt = mode switch
+        {
+            "TranslateVi" => $"Translate the following text into natural Vietnamese:\n\n{safeText}",
+            "Explain"     => $"Explain what this code or error means and how to fix any issues:\n\n{safeText}",
+            "FixGrammar"  => $"Fix grammar, spelling, and clarity while keeping the original meaning:\n\n{safeText}",
+            _             => $"Summarize the following concisely in bullet points:\n\n{safeText}"
+        };
+
+        (Application.Current as App)?.ShowLocalAiWindow(this, prompt);
+    }
+
+    private async Task RunChainedNextPromptAsync()
+    {
+        var saved = _db is not null
+            ? await _db.GetSavedPromptsAsync(_lifetimeCts.Token).ConfigureAwait(true)
+            : new List<SavedPrompt>();
+
+        var picker = new Window
+        {
+            Title = "Chain Next Prompt ({{last_output}} ready)",
+            Width = 420,
+            Height = 300,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x1E)),
+            Foreground = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD4))
+        };
+
+        var root = new DockPanel { Margin = new Thickness(12) };
+        var runBtn = new Button
+        {
+            Content = "Run Next →",
+            Style = (Style)FindResource("DarkButton"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 8, 0, 0),
+            IsDefault = true
+        };
+        DockPanel.SetDock(runBtn, Dock.Bottom);
+        root.Children.Add(runBtn);
+
+        var list = new ListBox
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x25, 0x25, 0x26)),
+            Foreground = new SolidColorBrush(Color.FromRgb(0xD4, 0xD4, 0xD4)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3A))
+        };
+
+        foreach (var p in saved)
+            list.Items.Add(new ListBoxItem { Content = $"★ {p.Title}", Tag = p.Content });
+        foreach (var (title, content) in BuiltInPromptPresets)
+            list.Items.Add(new ListBoxItem { Content = title, Tag = content });
+
+        if (list.Items.Count > 0)
+            list.SelectedIndex = 0;
+
+        runBtn.Click += (_, _) => picker.DialogResult = true;
+        list.MouseDoubleClick += (_, _) => picker.DialogResult = true;
+        root.Children.Add(list);
+        picker.Content = root;
+
+        if (picker.ShowDialog() == true && list.SelectedItem is ListBoxItem { Tag: string nextTemplate })
+        {
+            TemplateBox.Text = nextTemplate;
+            OnRunTemplateClick(this, new RoutedEventArgs());
+        }
+    }
+
     private static string? TryGetResource(string key)
         => Application.Current?.TryFindResource(key) as string;
 
+    private void OnDismissWelcomeClick(object sender, RoutedEventArgs e)
+    {
+        _welcomeDismissed = true;
+        WelcomeCard.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnCheatSheetClick(object sender, RoutedEventArgs e)
+        => ShowCheatSheet();
+
+    private void ShowCheatSheet()
+    {
+        if (_isLocked)
+            return;
+        new Views.CheatSheetWindow { Owner = this }.ShowDialog();
+    }
+
     private void OnSettingsClick(object sender, RoutedEventArgs e)
     {
+        if (_isLocked)
+            return;
         if (Application.Current is App app)
             app.ShowSettingsWindow(this);
     }
@@ -1020,12 +2160,16 @@ public partial class MainWindow : Window
 
     private async void OnBackupClick(object sender, RoutedEventArgs e)
     {
+        if (_isLocked)
+            return;
         if (Application.Current is App app)
             await app.RunBackupDialogAsync(this, _lifetimeCts.Token).ConfigureAwait(true);
     }
 
     private async void OnRestoreClick(object sender, RoutedEventArgs e)
     {
+        if (_isLocked)
+            return;
         if (Application.Current is App app)
             await app.RunRestoreDialogAsync(this, _lifetimeCts.Token).ConfigureAwait(true);
     }
@@ -1038,6 +2182,12 @@ public partial class MainWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.F1)
+        {
+            ShowCheatSheet();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.L && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
         {
             HandleCtrlL();
@@ -1062,13 +2212,11 @@ public partial class MainWindow : Window
         ApplyLockState(true);
     }
 
-    private int _failedPinAttempts;
-    private DateTime _pinCooldownUntilUtc = DateTime.MinValue;
-
     public void ApplyLockState(bool locked)
     {
         _isLocked = locked;
         (Application.Current as App)?.SetLocked(locked);
+        SetUnderlyingContentEnabled(!locked);
         if (locked)
         {
             PreviewPaneBorder.Visibility = Visibility.Collapsed;
@@ -1082,11 +2230,21 @@ public partial class MainWindow : Window
         }
         else
         {
-            _failedPinAttempts = 0;
-            _pinCooldownUntilUtc = DateTime.MinValue;
             LockOverlay.Visibility = Visibility.Collapsed;
             LockPinBox.Clear();
             LockErrorText.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void SetUnderlyingContentEnabled(bool enabled)
+    {
+        if (Content is not Grid rootGrid)
+            return;
+
+        foreach (UIElement child in rootGrid.Children)
+        {
+            if (!ReferenceEquals(child, LockOverlay))
+                child.IsEnabled = enabled;
         }
     }
 
@@ -1103,39 +2261,34 @@ public partial class MainWindow : Window
         if (!_isLocked)
             return;
 
-        var now = DateTime.UtcNow;
-        if (now < _pinCooldownUntilUtc)
+        var pin = LockPinBox.Password;
+        var app = Application.Current as App;
+        if (app is not null)
         {
-            var secs = Math.Max(1, (int)Math.Ceiling((_pinCooldownUntilUtc - now).TotalSeconds));
-            LockErrorText.Text = $"Too many failed attempts. Try again in {secs}s.";
+            if (app.TryVerifyPinWithCooldown(pin, out var cooldownSecs))
+            {
+                ApplyLockState(false);
+                RefreshClips();
+                return;
+            }
+
+            if (cooldownSecs > 0)
+            {
+                LockErrorText.Text = $"Too many failed attempts. Try again in {cooldownSecs}s.";
+                LockErrorText.Visibility = Visibility.Visible;
+                LockPinBox.Clear();
+                LockPinBox.Focus();
+                return;
+            }
+
+            LockErrorText.Text = TryGetResource("Lock_IncorrectPin") ?? "Incorrect PIN. Please try again.";
             LockErrorText.Visibility = Visibility.Visible;
             LockPinBox.Clear();
             LockPinBox.Focus();
             return;
         }
 
-        var settings = (Application.Current as App)?.Settings?.Current;
-        var pin = LockPinBox.Password;
-
-        if (settings?.PinHash is not null && settings.PinSalt is not null &&
-            SettingsService.VerifyPin(pin, settings.PinHash, settings.PinSalt))
-        {
-            ApplyLockState(false);
-            RefreshClips();
-        }
-        else
-        {
-            _failedPinAttempts++;
-            if (_failedPinAttempts >= 5)
-            {
-                _pinCooldownUntilUtc = DateTime.UtcNow.AddSeconds(30);
-                _failedPinAttempts = 0;
-            }
-            LockErrorText.Text = TryGetResource("Lock_IncorrectPin") ?? "Incorrect PIN. Please try again.";
-            LockErrorText.Visibility = Visibility.Visible;
-            LockPinBox.Clear();
-            LockPinBox.Focus();
-        }
+        ApplyLockState(false);
     }
 
     private void OnClipContextMenuOpened(object sender, RoutedEventArgs e)
@@ -1155,6 +2308,306 @@ public partial class MainWindow : Window
 
         if (cm.Items.Count > 1 && cm.Items[1] is MenuItem editText)
             editText.IsEnabled = isText;
+
+        var selectedTextCount = ClipListBox.SelectedItems
+            .OfType<ClipRow>()
+            .Count(r => r.Clip.ContentType == ClipContentType.Text &&
+                        !r.Clip.IsSensitive &&
+                        !string.IsNullOrEmpty(r.Clip.TextContent));
+
+        if (CtxCompareClips is not null)
+            CtxCompareClips.IsEnabled = selectedTextCount == 2;
+        if (CtxMergeClips is not null)
+            CtxMergeClips.IsEnabled = selectedTextCount >= 2;
+        if (CtxExportImageOcr is not null)
+        {
+            CtxExportImageOcr.IsEnabled = ClipListBox.SelectedItems
+                .OfType<ClipRow>()
+                .Any(r => r.Clip.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(r.Clip.ImagePath));
+        }
+        if (CtxAskLocalAi is not null)
+        {
+            var hasReadableText = ClipListBox.SelectedItem is ClipRow sel &&
+                                  !sel.Clip.IsSensitive &&
+                                  (!string.IsNullOrWhiteSpace(sel.Clip.TextContent) ||
+                                   !string.IsNullOrWhiteSpace(sel.Clip.OcrText));
+            CtxAskLocalAi.IsEnabled = hasReadableText;
+        }
+    }
+
+    private async void OnCompareClipsClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || _db is null)
+            return;
+
+        var selected = ClipListBox.SelectedItems
+            .OfType<ClipRow>()
+            .Where(r => r.Clip.ContentType == ClipContentType.Text &&
+                        !r.Clip.IsSensitive &&
+                        !string.IsNullOrEmpty(r.Clip.TextContent))
+            .Select(r => r.Clip)
+            .Take(2)
+            .ToList();
+
+        if (selected.Count != 2)
+        {
+            Views.ToastWindow.ShowToast("Select 2 text clips to compare (Ctrl+Click).");
+            return;
+        }
+
+        var dlg = new Views.ClipDiffWindow(selected[0], selected[1]) { Owner = this };
+        if (dlg.ShowDialog() != true)
+            return;
+
+        if (dlg.ResultAction == Views.ClipDiffWindow.DiffAction.DeleteOlder && dlg.ClipIdToDelete is long delId)
+        {
+            await _db.DeleteClipAsync(delId, _lifetimeCts.Token).ConfigureAwait(true);
+            await RefreshClipsAsync(SearchBox.Text, _lifetimeCts.Token).ConfigureAwait(true);
+            Views.ToastWindow.ShowToast("Deleted duplicate clip.");
+        }
+        else if (dlg.ResultAction == Views.ClipDiffWindow.DiffAction.Merged && !string.IsNullOrEmpty(dlg.MergedText))
+        {
+            if (PasteHelper.TrySetClipboardText(dlg.MergedText))
+                Views.ToastWindow.ShowToast("Merged and copied to clipboard!");
+        }
+    }
+
+    private void OnMergeClipsClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked)
+            return;
+
+        var texts = ClipListBox.SelectedItems
+            .OfType<ClipRow>()
+            .Where(r => r.Clip.ContentType == ClipContentType.Text &&
+                        !r.Clip.IsSensitive &&
+                        !string.IsNullOrEmpty(r.Clip.TextContent))
+            .Select(r => r.Clip.TextContent)
+            .ToList();
+
+        if (texts.Count < 2)
+        {
+            Views.ToastWindow.ShowToast("Select 2 or more text clips to merge.");
+            return;
+        }
+
+        var merged = ClipDiffService.Merge(texts);
+        if (PasteHelper.TrySetClipboardText(merged))
+            Views.ToastWindow.ShowToast($"Merged {texts.Count} clips!");
+    }
+
+    private async void OnDeduplicateHistoryClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || _db is null)
+            return;
+
+        var recent = await _db.GetRecentClipsAsync(null, 500, _lifetimeCts.Token).ConfigureAwait(true);
+        var dupIds = ClipDiffService.FindDuplicateClipIds(recent);
+        if (dupIds.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("No duplicate clips found.");
+            return;
+        }
+
+        foreach (var id in dupIds)
+            await _db.DeleteClipAsync(id, _lifetimeCts.Token).ConfigureAwait(true);
+
+        await RefreshClipsAsync(SearchBox.Text, _lifetimeCts.Token).ConfigureAwait(true);
+        Views.ToastWindow.ShowToast($"Removed {dupIds.Count} duplicate clip(s).");
+    }
+
+    private async void OnFindSimilarClipsClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || _db is null)
+            return;
+
+        var recent = await _db.GetRecentClipsAsync(null, 200, _lifetimeCts.Token).ConfigureAwait(true);
+        var pairs = ClipDiffService.FindSimilarClipPairs(recent, minSimilarity: 0.85, maxPairs: 25);
+        if (pairs.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("No similar clips (≥85%) found.");
+            return;
+        }
+
+        int deletedCount = 0;
+        foreach (var pair in pairs)
+        {
+            var dlg = new Views.ClipDiffWindow(pair.Newer, pair.Older) { Owner = this };
+            if (dlg.ShowDialog() != true)
+                continue;
+
+            if (dlg.ResultAction == Views.ClipDiffWindow.DiffAction.DeleteOlder &&
+                dlg.ClipIdToDelete is long delId)
+            {
+                await _db.DeleteClipAsync(delId, _lifetimeCts.Token).ConfigureAwait(true);
+                deletedCount++;
+            }
+            else if (dlg.ResultAction == Views.ClipDiffWindow.DiffAction.Merged &&
+                     !string.IsNullOrEmpty(dlg.MergedText))
+            {
+                if (PasteHelper.TrySetClipboardText(dlg.MergedText))
+                    Views.ToastWindow.ShowToast("Merged and copied to clipboard!");
+            }
+        }
+
+        if (deletedCount > 0)
+        {
+            await RefreshClipsAsync(SearchBox.Text, _lifetimeCts.Token).ConfigureAwait(true);
+            Views.ToastWindow.ShowToast($"Deleted {deletedCount} similar older clip(s).");
+        }
+    }
+
+    private async void OnPinStickyNoteClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row || row.Clip.IsSensitive)
+            return;
+
+        if (row.Clip.ContentType == ClipContentType.Image && !string.IsNullOrWhiteSpace(row.Clip.ImagePath))
+        {
+            try
+            {
+                var img = await PasteHelper.TryLoadClipboardImageAsync(row.Clip.ImagePath, _lifetimeCts.Token).ConfigureAwait(true);
+                if (img is not null)
+                    new Views.StickyNoteWindow(img).Show();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(row.Clip.TextContent))
+            new Views.StickyNoteWindow(row.Clip.TextContent).Show();
+    }
+
+    private async void OnOcrSnipClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked)
+            return;
+
+        var prevState = WindowState;
+        Hide();
+        await Task.Delay(120).ConfigureAwait(true);
+
+        byte[]? pngBytes = null;
+        var selectedAction = Views.SnipAction.OcrText;
+        try
+        {
+            var snip = new Views.ScreenSnipWindow();
+            if (snip.ShowDialog() == true)
+            {
+                pngBytes = snip.CapturedPngBytes;
+                selectedAction = snip.SelectedAction;
+            }
+        }
+        finally
+        {
+            Show();
+            WindowState = prevState;
+            Activate();
+        }
+
+        if (pngBytes is null || pngBytes.Length == 0)
+            return;
+
+        if (selectedAction == Views.SnipAction.CopyImage)
+        {
+            var bmp = Views.ScreenSnipWindow.DecodePngToBitmapSource(pngBytes);
+            if (PasteHelper.TrySetClipboardImage(bmp))
+                Views.ToastWindow.ShowToast("Snip image copied to clipboard!");
+            return;
+        }
+
+        if (selectedAction == Views.SnipAction.PinSticky)
+        {
+            var bmp = Views.ScreenSnipWindow.DecodePngToBitmapSource(pngBytes);
+            new Views.StickyNoteWindow(bmp).Show();
+            return;
+        }
+
+        string text;
+        try
+        {
+            text = await OcrService.RecognizePngBytesAsync(pngBytes, _lifetimeCts.Token).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            Views.ToastWindow.ShowToast("No text detected in selected area.");
+            return;
+        }
+
+        if (PasteHelper.TrySetClipboardText(text))
+            Views.ToastWindow.ShowToast("OCR text copied to clipboard!");
+    }
+
+    private async void OnRunBoardPlaybookClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || _db is null || BoardListBox.SelectedItem is not BoardItem board)
+        {
+            Views.ToastWindow.ShowToast(TryGetResource("Dlg_SelectBoardFirst") as string ?? "Select a board first.");
+            return;
+        }
+
+        var pinned = await _db.GetBoardClipsAsync(board.Id, _lifetimeCts.Token).ConfigureAwait(true);
+        var textClips = pinned
+            .Where(c => c.ContentType == ClipContentType.Text &&
+                        !c.IsSensitive &&
+                        !string.IsNullOrEmpty(c.TextContent))
+            .ToList();
+
+        if (textClips.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("No text clips in this board.");
+            return;
+        }
+
+        if (Application.Current is App app)
+        {
+            foreach (var clip in textClips)
+                app.EnqueueSequentialClip(clip);
+            Views.ToastWindow.ShowToast($"Queued {textClips.Count} clip(s) from '{board.Name}'.");
+        }
+    }
+
+    private async void OnExportBoardMarkdownClick(object sender, RoutedEventArgs e)
+    {
+        if (_isLocked || _db is null || BoardListBox.SelectedItem is not BoardItem board)
+        {
+            Views.ToastWindow.ShowToast(TryGetResource("Dlg_SelectBoardFirst") as string ?? "Select a board first.");
+            return;
+        }
+
+        var clips = await _db.GetBoardClipsAsync(board.Id, _lifetimeCts.Token).ConfigureAwait(true);
+        if (clips.Count == 0)
+        {
+            Views.ToastWindow.ShowToast("Selected board has no clips.");
+            return;
+        }
+
+        var safeBoardFile = string.Concat(board.Name.Replace(' ', '_')
+            .Select(ch => Array.IndexOf(System.IO.Path.GetInvalidFileNameChars(), ch) >= 0 ? '_' : ch));
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "Markdown (*.md)|*.md",
+            FileName = $"{safeBoardFile}-{DateTime.Now:yyyyMMdd}.md"
+        };
+        if (dlg.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            StorageService.ExportBoardToMarkdownFile(board.Name, clips, dlg.FileName);
+            Views.ToastWindow.ShowToast($"Exported '{board.Name}' to Markdown!");
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Failed to export board markdown: {ex}");
+            Views.ToastWindow.ShowToast("Failed to export board.");
+        }
     }
 
     private async void OnEditClipTextClick(object sender, RoutedEventArgs e)
@@ -1282,7 +2735,7 @@ public partial class MainWindow : Window
 
     private async void OnDeletePinnedClipClick(object sender, RoutedEventArgs e)
     {
-        if (_db is null || PinnedClipListBox.SelectedItem is not ClipRow row)
+        if (_isLocked || _db is null || PinnedClipListBox.SelectedItem is not ClipRow row)
             return;
 
         var confirm = MessageBox.Show(this,
@@ -1308,7 +2761,7 @@ public partial class MainWindow : Window
 
     private async void OnUnpinClipClick(object sender, RoutedEventArgs e)
     {
-        if (_db is null || PinnedClipListBox.SelectedItem is not ClipRow row)
+        if (_isLocked || _db is null || PinnedClipListBox.SelectedItem is not ClipRow row)
             return;
 
         try
@@ -1327,7 +2780,7 @@ public partial class MainWindow : Window
 
     private void OnTransformClick(object sender, RoutedEventArgs e)
     {
-        if (ClipListBox.SelectedItem is not ClipRow row)
+        if (_isLocked || ClipListBox.SelectedItem is not ClipRow row)
             return;
         if (row.Clip.ContentType != ClipContentType.Text
             || row.Clip.IsSensitive
@@ -1350,6 +2803,13 @@ public partial class MainWindow : Window
             "UrlEncode"   => TextTransformService.UrlEncode(text),
             "UrlDecode"   => TextTransformService.UrlDecode(text),
             "TrimDedupe"  => TextTransformService.TrimAndRemoveDuplicateLines(text),
+            "TsvToMarkdown" => TextTransformService.TsvToMarkdownTable(text),
+            "LinesToJsonArray" => TextTransformService.LinesToJsonArray(text),
+            "LinesToSqlIn" => TextTransformService.LinesToSqlIn(text),
+            "XmlPretty" => TextTransformService.XmlPretty(text),
+            "ExtractJsonKeys" => TextTransformService.ExtractJsonKeys(text),
+            "HashSha256" => DevToolsService.ComputeSha256(text),
+            "HashMd5" => DevToolsService.ComputeMd5(text),
             _             => null
         };
 

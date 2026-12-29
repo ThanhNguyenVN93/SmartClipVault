@@ -80,7 +80,10 @@ public sealed class OcrService : IDisposable
                     {
                         var isSensitive = SecretDetector.IsSensitive(ocrText);
                         if (isSensitive)
+                        {
                             item.IsSensitive = true;
+                            PasteHelper.ProtectImageFileInPlace(validatedPath);
+                        }
 
                         _databaseService.UpdateOcrText(item.Id, ocrText, isSensitive);
                     }
@@ -169,18 +172,37 @@ public sealed class OcrService : IDisposable
         var fileInfo = new FileInfo(imagePath);
         if (!fileInfo.Exists ||
             (fileInfo.Attributes & FileAttributes.Directory) != 0 ||
-            (fileInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            (fileInfo.Attributes & FileAttributes.ReparsePoint) != 0 ||
+            fileInfo.Length <= 0 ||
+            fileInfo.Length > 64L * 1024 * 1024)
         {
             return string.Empty;
         }
 
-        using var fileStream = new FileStream(
-            imagePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
-        using var stream = fileStream.AsRandomAccessStream();
+        using var plainStream = PasteHelper.OpenValidatedImageStream(imagePath);
+        using var stream = plainStream.AsRandomAccessStream();
+        return await ExtractOcrTextFromStreamAsync(engine, stream, cancellationToken).ConfigureAwait(false);
+    }
 
+    public static async Task<string> RecognizePngBytesAsync(byte[] pngBytes, CancellationToken cancellationToken = default)
+    {
+        if (pngBytes is null || pngBytes.Length == 0)
+            return string.Empty;
+
+        var engine = OcrEngine.TryCreateFromUserProfileLanguages();
+        if (engine is null)
+            return string.Empty;
+
+        using var ms = new MemoryStream(pngBytes, writable: false);
+        using var stream = ms.AsRandomAccessStream();
+        return await ExtractOcrTextFromStreamAsync(engine, stream, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<string> ExtractOcrTextFromStreamAsync(
+        OcrEngine engine,
+        Windows.Storage.Streams.IRandomAccessStream stream,
+        CancellationToken cancellationToken)
+    {
         var decoder = await BitmapDecoder.CreateAsync(stream).AsTask(cancellationToken).ConfigureAwait(false);
         var pixelWidth = decoder.PixelWidth;
         var pixelHeight = decoder.PixelHeight;
@@ -202,6 +224,39 @@ public sealed class OcrService : IDisposable
 
         var result = await engine.RecognizeAsync(bitmap).AsTask(cancellationToken).ConfigureAwait(false);
         return result.Text;
+    }
+
+    public static string JoinOcrLines(string? ocrText)
+    {
+        if (string.IsNullOrWhiteSpace(ocrText))
+            return string.Empty;
+
+        var lines = ocrText.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var sb = new System.Text.StringBuilder();
+
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                if (sb.Length > 0 && !sb.ToString().EndsWith("\n\n", StringComparison.Ordinal))
+                    sb.AppendLine().AppendLine();
+                continue;
+            }
+
+            if (sb.Length > 0 && !sb.ToString().EndsWith('\n'))
+                sb.Append(' ');
+
+            sb.Append(trimmed);
+
+            if (trimmed.EndsWith('.') || trimmed.EndsWith('!') || trimmed.EndsWith('?') || trimmed.EndsWith(':'))
+            {
+                if (i + 1 < lines.Length && !string.IsNullOrWhiteSpace(lines[i + 1]))
+                    sb.AppendLine();
+            }
+        }
+
+        return sb.ToString().Trim();
     }
 
     private static BitmapTransform CreateScaledTransformIfNeeded(uint width, uint height)

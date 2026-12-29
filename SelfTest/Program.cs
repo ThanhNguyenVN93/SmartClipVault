@@ -1491,8 +1491,1081 @@ Add("SettingsService_TryUpdateStartupShortcutAt_CreatesAndDeletesLnkFile", () =>
     }
     finally
     {
+        SqliteConnection.ClearAllPools();
         if (Directory.Exists(dir))
             Directory.Delete(dir, recursive: true);
+    }
+});
+
+// ─── PlaceholderService ────────────────────────────────────────────────────────
+
+Add("PlaceholderService_ParseVariables_InputMultilineSelectAndDeduplication", () =>
+{
+    var tpl = "Lang: {{input:Language=C#}} / {{input:Language}} | Tone: {{select:Tone=Formal|Casual|Concise}} | Notes: {{multiline:Notes}}";
+    var vars = PlaceholderService.ParseVariables(tpl);
+    AssertEqual(3, vars.Count, "deduplicated variable count");
+    AssertEqual("Language", vars[0].Label, "var 0 label");
+    AssertEqual(PromptVariableKind.Text, vars[0].Kind, "var 0 kind");
+    AssertEqual("C#", vars[0].DefaultValue, "var 0 default");
+    AssertEqual("Tone", vars[1].Label, "var 1 label");
+    AssertEqual(PromptVariableKind.Select, vars[1].Kind, "var 1 kind");
+    AssertEqual(3, vars[1].Options.Count, "var 1 options count");
+    AssertEqual("Formal", vars[1].DefaultValue, "var 1 default");
+    AssertEqual("Notes", vars[2].Label, "var 2 label");
+    AssertEqual(PromptVariableKind.Multiline, vars[2].Kind, "var 2 kind");
+});
+
+Add("PlaceholderService_Expand_BuiltInTokensAndSinglePassNoReExpansion", () =>
+{
+    var tpl = "Date={{date}} Clip={{clip}} Clipboard={{CLIPBOARD}}";
+    var result = PlaceholderService.Expand(tpl, "{{date}} raw");
+    Assert(result.Contains("Clip={{date}} raw", StringComparison.Ordinal), "clip should not be re-expanded");
+    Assert(result.Contains("Clipboard={{date}} raw", StringComparison.Ordinal), "clipboard should not be re-expanded");
+    Assert(!result.StartsWith("Date={{date}}", StringComparison.Ordinal), "date token should expand");
+
+    var uuidResult = PlaceholderService.Expand("ID={{uuid}}");
+    Assert(Guid.TryParse(uuidResult["ID=".Length..], out _), "uuid should be valid GUID");
+});
+
+Add("PlaceholderService_Expand_InteractiveVariablesWithOverridesAndDefaults", () =>
+{
+    var tpl = "Review {{input:Language=C#}} ({{select:Mode=Fast|Deep}}) for {{input:Language}}: {{clip}}";
+    var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["input:Language"] = "Rust",
+        ["select:Mode"] = "Deep"
+    };
+    var result = PlaceholderService.Expand(tpl, "fn main() {}", values);
+    AssertEqual("Review Rust (Deep) for Rust: fn main() {}", result, "expanded result");
+
+    var defaultOnly = PlaceholderService.Expand(tpl, "code");
+    AssertEqual("Review C# (Fast) for C#: code", defaultOnly, "default fallback result");
+});
+
+Add("PlaceholderService_RequiresClip_DetectsClipAndClipboardCaseInsensitively", () =>
+{
+    Assert(PlaceholderService.RequiresClip("Summarize {{CLIP}}"), "should detect {{CLIP}}");
+    Assert(PlaceholderService.RequiresClip("Use {{Clipboard}}"), "should detect {{Clipboard}}");
+    Assert(!PlaceholderService.RequiresClip("Hello {{input:Name}}"), "should be false when no clip token");
+});
+
+Add("PlaceholderService_Expand_UnknownTokensPreserved", () =>
+{
+    var result = PlaceholderService.Expand("Keep {{unknown_token}} intact");
+    AssertEqual("Keep {{unknown_token}} intact", result, "unknown token preserved");
+});
+
+Add("SecretDetector_Redact_MasksSecretsAndCounts", () =>
+{
+    var input = "key=sk-1234567890abcdefghij123456 and jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig123";
+    var redacted = SecretDetector.Redact(input, out var count);
+    Assert(count >= 2, $"expected at least 2 secrets redacted, got {count}");
+    Assert(!redacted.Contains("sk-1234567890", StringComparison.Ordinal), "OpenAI key should be redacted");
+    Assert(!redacted.Contains("eyJhbGciOiJIUzI1NiJ9", StringComparison.Ordinal), "JWT should be redacted");
+    Assert(redacted.Contains("[REDACTED_API_KEY]", StringComparison.Ordinal), "API key marker missing");
+    Assert(redacted.Contains("[REDACTED_JWT]", StringComparison.Ordinal), "JWT marker missing");
+});
+
+Add("PromptMemoryService_SaveAndLoadRoundTrip", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-pm-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var path = Path.Combine(dir, "prompt-vars.json");
+        PromptMemoryService.SaveValues(new Dictionary<string, string>
+        {
+            ["input:Language"] = "TypeScript",
+            ["select:Tone"] = "Concise"
+        }, path);
+
+        var loaded = PromptMemoryService.Load(path);
+        AssertEqual("TypeScript", loaded["input:Language"], "loaded Language");
+        AssertEqual("Concise", loaded["select:Tone"], "loaded Tone");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("DatabaseService_SavedPromptsCrudAndUseCount", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-sp-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var created = db.SavePromptAsync("My Review", "Review {{clip}}").GetAwaiter().GetResult();
+        Assert(created.Id > 0, "saved prompt id should be > 0");
+
+        db.IncrementSavedPromptUseCountAsync(created.Id).GetAwaiter().GetResult();
+        var updated = db.SavePromptAsync("My Review", "Review {{input:Lang=C#}}: {{clip}}").GetAwaiter().GetResult();
+        AssertEqual(created.Id, updated.Id, "upsert by title should reuse id");
+
+        var list = db.GetSavedPromptsAsync().GetAwaiter().GetResult();
+        AssertEqual(1, list.Count, "saved prompts count");
+        AssertEqual(1L, list[0].UseCount, "use count incremented");
+        AssertEqual("Review {{input:Lang=C#}}: {{clip}}", list[0].Content, "content updated");
+
+        db.DeleteSavedPromptAsync(created.Id).GetAwaiter().GetResult();
+        var afterDelete = db.GetSavedPromptsAsync().GetAwaiter().GetResult();
+        AssertEqual(0, afterDelete.Count, "saved prompts count after delete");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("PlaceholderService_Conditionals_IfClipAndIfVariable", () =>
+{
+    var tpl = "Header{{#if clip}}\nClip: {{clip}}{{/if}}{{#if Notes}}\nNotes: {{input:Notes}}{{/if}}";
+    var withBoth = PlaceholderService.Expand(tpl, "hello", new Dictionary<string, string> { ["Notes"] = "check" });
+    AssertEqual("Header\nClip: hello\nNotes: check", withBoth, "both truthy");
+
+    var withNeither = PlaceholderService.Expand(tpl, "   ", new Dictionary<string, string> { ["Notes"] = "" });
+    AssertEqual("Header", withNeither, "neither truthy");
+});
+
+Add("PlaceholderService_Filters_TrimLinesRedactJsonPretty", () =>
+{
+    var trimmedUpper = PlaceholderService.Expand("{{clip|trim|upper}}", "  hello  ");
+    AssertEqual("HELLO", trimmedUpper, "trim + upper");
+
+    var lines2 = PlaceholderService.Expand("{{clip|lines:2}}", "a\nb\nc\nd");
+    AssertEqual($"a{Environment.NewLine}b", lines2, "lines:2");
+
+    var redacted = PlaceholderService.Expand("{{clip|redact}}", "token=sk-1234567890abcdefghij123456");
+    Assert(redacted.Contains("[REDACTED_API_KEY]", StringComparison.Ordinal), "redact filter");
+
+    var pretty = PlaceholderService.Expand("{{clip|json_pretty}}", "{\"a\":1}");
+    Assert(pretty.Contains('\n'), "json_pretty should indent");
+});
+
+Add("PromptLibraryService_ExportAndImportRoundTrip", () =>
+{
+    var prompts = new List<SavedPrompt>
+    {
+        new() { Title = "Code Review", Content = "Review {{clip}}", Trigger = "/rev" },
+        new() { Title = "Translate", Content = "Translate {{clip}}", Trigger = "/tr" }
+    };
+    var json = PromptLibraryService.ExportToJson(prompts);
+    var imported = PromptLibraryService.ImportFromJson(json);
+    AssertEqual(2, imported.Count, "imported count");
+    AssertEqual("Code Review", imported[0].Title, "title 0");
+    AssertEqual("/rev", imported[0].Trigger, "trigger 0");
+    AssertEqual("/tr", imported[1].Trigger, "trigger 1");
+});
+
+Add("DatabaseService_SavedPrompts_TriggerPersistence", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-spt-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+        var saved = db.SavePromptAsync("Quick Review", "Review {{clip}}", "/rev").GetAwaiter().GetResult();
+        AssertEqual("/rev", saved.Trigger, "returned trigger");
+        var list = db.GetSavedPromptsAsync().GetAwaiter().GetResult();
+        AssertEqual("/rev", list[0].Trigger, "persisted trigger");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("ClipDiffService_AreEquivalent_ExactAndIgnoreWhitespace", () =>
+{
+    Assert(ClipDiffService.AreEquivalent("hello", "hello"), "exact match");
+    Assert(!ClipDiffService.AreEquivalent("hello  world", "hello world", ignoreWhitespace: false), "strict whitespace mismatch");
+    Assert(ClipDiffService.AreEquivalent("hello  \n world", "hello world", ignoreWhitespace: true), "ignore whitespace match");
+});
+
+Add("ClipDiffService_ComputeLineDiff_DetectsAddedRemovedUnchanged", () =>
+{
+    var diff = ClipDiffService.ComputeLineDiff("a\nb\nc", "a\nx\nc\nd");
+    Assert(diff.Any(d => d.Kind == DiffLineKind.Unchanged && d.Text == "a"), "line a unchanged");
+    Assert(diff.Any(d => d.Kind == DiffLineKind.Removed && d.Text == "b"), "line b removed");
+    Assert(diff.Any(d => d.Kind == DiffLineKind.Added && d.Text == "x"), "line x added");
+    Assert(diff.Any(d => d.Kind == DiffLineKind.Added && d.Text == "d"), "line d added");
+});
+
+Add("ClipDiffService_FindDuplicateClipIds_KeepsNewestAndPinnedStarred", () =>
+{
+    var now = DateTime.UtcNow;
+    var clips = new List<ClipItem>
+    {
+        new() { Id = 1, ContentType = ClipContentType.Text, TextContent = "dup", CreatedAt = now.AddMinutes(-10) },
+        new() { Id = 2, ContentType = ClipContentType.Text, TextContent = "dup", CreatedAt = now.AddMinutes(-1) },
+        new() { Id = 3, ContentType = ClipContentType.Text, TextContent = "pinned", CreatedAt = now.AddMinutes(-20), PinBoardId = 1 },
+        new() { Id = 4, ContentType = ClipContentType.Text, TextContent = "pinned", CreatedAt = now.AddMinutes(-2) }
+    };
+
+    var toDelete = ClipDiffService.FindDuplicateClipIds(clips);
+    AssertEqual(2, toDelete.Count, "should delete older 'dup' (1) and unpinned 'pinned' (4)");
+    Assert(toDelete.Contains(1), "should delete older unpinned dup");
+    Assert(toDelete.Contains(4), "should delete unpinned copy when pinned copy exists");
+});
+
+Add("SecretDetector_CustomRedactTerms_MasksConfiguredTerms", () =>
+{
+    try
+    {
+        SecretDetector.ConfigureCustomTerms(new[] { "@internal.corp", "ProjectPhoenix" });
+        var redacted = SecretDetector.Redact("Contact alice@internal.corp about projectphoenix.", out var count);
+        AssertEqual(2, count, "custom redact count");
+        Assert(!redacted.Contains("@internal.corp", StringComparison.OrdinalIgnoreCase), "domain redacted");
+        Assert(!redacted.Contains("projectphoenix", StringComparison.OrdinalIgnoreCase), "project name redacted");
+        Assert(redacted.Contains("[REDACTED_CUSTOM]", StringComparison.Ordinal), "custom marker used");
+    }
+    finally
+    {
+        SecretDetector.ConfigureCustomTerms(null);
+    }
+});
+
+Add("ClipDiffService_ComputeSimilarity_And_FindSimilarClipPairs", () =>
+{
+    var exact = ClipDiffService.ComputeSimilarity("hello world", "hello world");
+    AssertEqual(1.0, exact, "exact similarity");
+
+    var near = ClipDiffService.ComputeSimilarity("Error in module UserService at line 42", "Error in module UserService at line 43");
+    Assert(near >= 0.85 && near < 1.0, $"expected near similarity in [0.85, 1.0), got {near}");
+
+    var now = DateTime.UtcNow;
+    var clips = new List<ClipItem>
+    {
+        new() { Id = 10, ContentType = ClipContentType.Text, TextContent = "Error in module UserService at line 42", CreatedAt = now.AddMinutes(-5) },
+        new() { Id = 11, ContentType = ClipContentType.Text, TextContent = "Error in module UserService at line 43", CreatedAt = now.AddMinutes(-1) },
+        new() { Id = 12, ContentType = ClipContentType.Text, TextContent = "Completely unrelated text about weather", CreatedAt = now }
+    };
+
+    var pairs = ClipDiffService.FindSimilarClipPairs(clips, minSimilarity: 0.85);
+    AssertEqual(1, pairs.Count, "similar pair count");
+    AssertEqual(11L, pairs[0].Newer.Id, "newer id");
+    AssertEqual(10L, pairs[0].Older.Id, "older id");
+});
+
+Add("DatabaseService_TryBumpRecentDuplicateClip_UpdatesTimestampWithoutDuplicating", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-bump-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var firstTime = DateTime.UtcNow.AddMinutes(-30);
+        var id1 = db.InsertClip(new ClipItem
+        {
+            ContentType = ClipContentType.Text,
+            TextContent = "bump-me",
+            CreatedAt = firstTime
+        });
+
+        var secondTime = DateTime.UtcNow;
+        var bumpedId = db.TryBumpRecentDuplicateClip(new ClipItem
+        {
+            ContentType = ClipContentType.Text,
+            TextContent = "bump-me",
+            CreatedAt = secondTime
+        });
+
+        AssertEqual(id1, bumpedId, "should return existing clip id");
+        var recent = db.GetRecentClips(null, 10);
+        AssertEqual(1, recent.Count, "should not insert duplicate row");
+        Assert(recent[0].CreatedAt > firstTime, "timestamp should be bumped");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("SettingsService_OcrSnipHotkeyAndAutoDedupeDefaults", () =>
+{
+    var s = new AppSettings();
+    AssertEqual("Ctrl+Shift+O", s.OcrSnipHotkey, "default OCR Snip hotkey");
+    Assert(!s.AutoDeduplicateHistory, "AutoDeduplicateHistory default false");
+});
+
+Add("PlaceholderService_IncludeResolver_And_CycleProtection", () =>
+{
+    string? Resolve(string name) => name switch
+    {
+        "Role" => "You are a {{input:RoleName=Senior Dev}}.",
+        "CycleA" => "A->{{include:CycleB}}",
+        "CycleB" => "B->{{include:CycleA}}",
+        _ => null
+    };
+
+    var expanded = PlaceholderService.Expand("{{include:Role}} Review: {{clip}}", "code", null, Resolve);
+    AssertEqual("You are a Senior Dev. Review: code", expanded, "nested include with variable");
+
+    var cycleSafe = PlaceholderService.Expand("Start:{{include:CycleA}}", null, null, Resolve);
+    AssertEqual("Start:A->B->", cycleSafe, "cycle should terminate cleanly without infinite loop");
+});
+
+Add("PlaceholderService_BoardResolver_InjectsBoardContext", () =>
+{
+    string? ResolveBoard(string board) => board.Equals("Rules", StringComparison.OrdinalIgnoreCase)
+        ? "Rule 1\n\nRule 2"
+        : null;
+
+    var expanded = PlaceholderService.Expand("Rules:\n{{board:Rules}}\n\nCode:\n{{clip}}", "fn()", null, null, ResolveBoard);
+    AssertEqual("Rules:\nRule 1\n\nRule 2\n\nCode:\nfn()", expanded, "board context injected");
+});
+
+Add("DatabaseService_PromptVersionHistory_SavesAndRestores", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-pver-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var p1 = db.SavePromptAsync("Reviewer", "v1 {{clip}}", "/rev").GetAwaiter().GetResult();
+        db.SavePromptAsync("Reviewer", "v2 {{clip}}", "/rev2").GetAwaiter().GetResult();
+
+        var versions = db.GetPromptVersionsAsync(p1.Id).GetAwaiter().GetResult();
+        AssertEqual(1, versions.Count, "should have 1 saved previous version");
+        AssertEqual("v1 {{clip}}", versions[0].Content, "version content");
+
+        var restored = db.RestorePromptVersionAsync(p1.Id, versions[0].Id).GetAwaiter().GetResult();
+        Assert(restored, "restore should succeed");
+
+        var current = db.ResolveSavedPromptContent("Reviewer");
+        AssertEqual("v1 {{clip}}", current, "restored content");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("PromptMemoryService_Profiles_SaveLoadDeleteRoundTrip", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-prof-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var path = Path.Combine(dir, "profiles.json");
+        PromptMemoryService.SaveProfile("C# Strict", new Dictionary<string, string> { ["input:Lang"] = "C#" }, path);
+        PromptMemoryService.SaveProfile("React Perf", new Dictionary<string, string> { ["input:Lang"] = "TypeScript" }, path);
+
+        var loaded = PromptMemoryService.LoadProfiles(path);
+        AssertEqual(2, loaded.Count, "profile count");
+        AssertEqual("C#", loaded["C# Strict"]["input:Lang"], "C# profile value");
+
+        PromptMemoryService.DeleteProfile("C# Strict", path);
+        var afterDel = PromptMemoryService.LoadProfiles(path);
+        AssertEqual(1, afterDel.Count, "profile count after delete");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("PlaceholderService_CodeblockLineNumbersQuoteAndLastOutput", () =>
+{
+    var cb = PlaceholderService.Expand("{{clip|codeblock:cs}}", "var x = 1;");
+    AssertEqual($"```cs{Environment.NewLine}var x = 1;{Environment.NewLine}```", cb, "codeblock filter");
+
+    var ln = PlaceholderService.Expand("{{clip|line_numbers}}", "a\nb");
+    AssertEqual($"1: a{Environment.NewLine}2: b", ln, "line_numbers filter");
+
+    var qt = PlaceholderService.Expand("{{clip|quote}}", "a\nb");
+    AssertEqual($"> a{Environment.NewLine}> b", qt, "quote filter");
+
+    PlaceholderService.SetLastOutput("step1-result");
+    var lo = PlaceholderService.Expand("Prev={{last_output}}");
+    AssertEqual("Prev=step1-result", lo, "last_output token");
+    PlaceholderService.SetLastOutput(null);
+});
+
+Add("DatabaseService_SavedPrompts_TagsAndPinOrdering", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-tagpin-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var p1 = db.SavePromptAsync("Popular", "A", null, "#general", isPinned: false).GetAwaiter().GetResult();
+        db.IncrementSavedPromptUseCountAsync(p1.Id).GetAwaiter().GetResult();
+        db.IncrementSavedPromptUseCountAsync(p1.Id).GetAwaiter().GetResult();
+
+        var p2 = db.SavePromptAsync("PinnedOne", "B", "/pin", "#code #review", isPinned: true).GetAwaiter().GetResult();
+        var list = db.GetSavedPromptsAsync().GetAwaiter().GetResult();
+
+        AssertEqual(2, list.Count, "prompt count");
+        AssertEqual(p2.Id, list[0].Id, "pinned prompt should sort first despite lower use count");
+        AssertEqual("#code #review", list[0].Tags, "tags persisted");
+        Assert(list[0].IsPinned, "IsPinned persisted");
+
+        db.SetSavedPromptPinnedAsync(p2.Id, false).GetAwaiter().GetResult();
+        var afterUnpin = db.GetSavedPromptsAsync().GetAwaiter().GetResult();
+        AssertEqual(p1.Id, afterUnpin[0].Id, "higher UseCount should sort first after unpin");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("SettingsService_PromptPaletteHotkeyDefault", () =>
+{
+    var s = new AppSettings();
+    AssertEqual("Ctrl+Shift+P", s.PromptPaletteHotkey, "default PromptPaletteHotkey");
+});
+
+Add("PlaceholderService_IndexedClipAndStarredResolvers", () =>
+{
+    string? ResolveIdx(int idx) => idx switch { 1 => "first", 2 => "second", _ => null };
+    string? ResolveStarred() => "starA\n\nstarB";
+
+    var res = PlaceholderService.Expand(
+        "1={{clip:1}} 2={{clip:2|upper}} S={{starred|singleline}}",
+        "first",
+        null,
+        null,
+        null,
+        ResolveIdx,
+        ResolveStarred);
+
+    AssertEqual("1=first 2=SECOND S=starA starB", res, "indexed clip and starred expanded");
+});
+
+Add("PlaceholderService_RequiredVariables_And_ValidateTemplate", () =>
+{
+    var vars = PlaceholderService.ParseVariables("{{input!:Goal}} and {{input:Optional}}");
+    AssertEqual(2, vars.Count, "var count");
+    Assert(vars[0].IsRequired, "Goal should be required");
+    Assert(!vars[1].IsRequired, "Optional should not be required");
+
+    var warnings = PlaceholderService.ValidateTemplate(
+        "{{#if clip}}hi {{include:Missing}} {{board:EmptyBoard}}",
+        _ => null,
+        _ => null);
+    AssertEqual(3, warnings.Count, "expected missing include, missing board, and unclosed #if");
+});
+
+Add("PromptLibraryService_MarkdownFrontmatterRoundTrip", () =>
+{
+    var prompts = new List<SavedPrompt>
+    {
+        new() { Title = "MD Review", Content = "Review:\n{{clip}}", Trigger = "/mdr", Tags = "#code #md", IsPinned = true },
+        new() { Title = "MD Translate", Content = "Translate:\n{{clip}}", Trigger = "/mdt", Tags = "#vi", IsPinned = false }
+    };
+
+    var md = PromptLibraryService.ExportToMarkdown(prompts);
+    var imported = PromptLibraryService.ImportFromMarkdown(md);
+    AssertEqual(2, imported.Count, "md imported count");
+    AssertEqual("MD Review", imported[0].Title, "title 0");
+    AssertEqual("/mdr", imported[0].Trigger, "trigger 0");
+    AssertEqual("#code #md", imported[0].Tags, "tags 0");
+    Assert(imported[0].IsPinned, "pinned 0");
+    Assert(imported[0].Content.Contains("{{clip}}", StringComparison.Ordinal), "content 0");
+});
+
+Add("DatabaseService_ResolveClipAtIndex_And_ResolveStarredClipsText", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-idxstar-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var now = DateTime.UtcNow;
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "oldest-star", IsStarred = true, CreatedAt = now.AddMinutes(-10) });
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "newest-plain", IsStarred = false, CreatedAt = now });
+
+        AssertEqual("newest-plain", db.ResolveClipAtIndex(1), "clip:1");
+        AssertEqual("oldest-star", db.ResolveClipAtIndex(2), "clip:2");
+        AssertEqual("oldest-star", db.ResolveStarredClipsText(), "starred text");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("DevToolsService_UnixTimestamp_JwtDecode_TrackingUrl_Color_WslPath", () =>
+{
+    Assert(DevToolsService.TryParseUnixTimestamp("1735430000", out _, out var iso), "10-digit epoch");
+    Assert(iso.StartsWith("2024-12-28", StringComparison.Ordinal), $"unexpected iso: {iso}");
+
+    Assert(DevToolsService.TryCleanTrackingUrl("https://example.com/p?id=42&utm_source=x&fbclid=y", out var cleaned), "clean url");
+    AssertEqual("https://example.com/p?id=42", cleaned, "cleaned url");
+
+    Assert(DevToolsService.TryConvertColor("#0E639C", out var hex, out var rgb, out var hsl), "hex color");
+    AssertEqual("#0E639C", hex, "hex");
+    AssertEqual("rgb(14, 99, 156)", rgb, "rgb");
+    Assert(hsl.StartsWith("hsl(", StringComparison.Ordinal), "hsl");
+
+    AssertEqual("/mnt/d/code/app", DevToolsService.ToWslPath(@"D:\code\app"), "wsl path");
+
+    // JWT header={"alg":"HS256"} payload={"sub":"123"}
+    var jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig";
+    Assert(DevToolsService.TryDecodeJwt(jwt, out var decoded, out _), "decode jwt");
+    Assert(decoded.Contains("\"sub\": \"123\"", StringComparison.Ordinal), "jwt payload sub");
+});
+
+Add("TextTransformService_TsvMarkdown_JsonArray_SqlIn", () =>
+{
+    var md = TextTransformService.TsvToMarkdownTable("Name\tRole\nAlice\tDev");
+    Assert(md.Contains("| Name | Role |", StringComparison.Ordinal), "md header");
+    Assert(md.Contains("| --- | --- |", StringComparison.Ordinal), "md separator");
+    Assert(md.Contains("| Alice | Dev |", StringComparison.Ordinal), "md row");
+
+    var arr = TextTransformService.LinesToJsonArray("a\nb\n");
+    Assert(arr.Contains("\"a\"", StringComparison.Ordinal) && arr.Contains("\"b\"", StringComparison.Ordinal), "json array");
+
+    var sql = TextTransformService.LinesToSqlIn("O'Reilly\nBob");
+    AssertEqual("IN ('O''Reilly', 'Bob')", sql, "sql in");
+});
+
+Add("MainWindow_MatchesAdvancedSearch_AppRegexType", () =>
+{
+    var codeClip = new ClipItem { ContentType = ClipContentType.Text, TextContent = "ERR-404 not found", SourceApp = "Code.exe" };
+    Assert(SmartClipVault.MainWindow.MatchesAdvancedSearch(codeClip, "app:Code"), "app filter");
+    Assert(!SmartClipVault.MainWindow.MatchesAdvancedSearch(codeClip, "app:Chrome"), "app mismatch");
+    Assert(SmartClipVault.MainWindow.MatchesAdvancedSearch(codeClip, @"regex:ERR-\d+"), "regex match");
+
+    var urlClip = new ClipItem { ContentType = ClipContentType.Text, TextContent = "https://github.com" };
+    Assert(SmartClipVault.MainWindow.MatchesAdvancedSearch(urlClip, "type:url"), "type:url");
+    Assert(!SmartClipVault.MainWindow.MatchesAdvancedSearch(urlClip, "type:json"), "not type:json");
+});
+
+Add("DevToolsService_Hash_Cidr_Cron_CurlConverters", () =>
+{
+    var sha = DevToolsService.ComputeSha256("abc");
+    AssertEqual("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", sha, "sha256");
+    var md5 = DevToolsService.ComputeMd5("abc");
+    AssertEqual("900150983cd24fb0d6963f7d28e17f72", md5, "md5");
+
+    Assert(DevToolsService.TryInspectCidr("192.168.1.42/24", out var cidr), "cidr");
+    Assert(cidr.Contains("192.168.1.0/24", StringComparison.Ordinal), "cidr network");
+    Assert(cidr.Contains("254 usable", StringComparison.Ordinal), "cidr usable count");
+
+    Assert(DevToolsService.TryExplainCron("*/5 * * * *", out var cron), "cron");
+    Assert(cron.Contains("Every 5 minute(s)", StringComparison.Ordinal), "cron text");
+
+    var curl = "curl -X POST https://api.example.com/items -H 'Content-Type: application/json' -d '{\"a\":1}'";
+    Assert(DevToolsService.TryConvertCurlToFetch(curl, out var fetch), "curl to fetch");
+    Assert(fetch.Contains("fetch(\"https://api.example.com/items\"", StringComparison.Ordinal), "fetch url");
+    Assert(fetch.Contains("method: \"POST\"", StringComparison.Ordinal), "fetch method");
+
+    Assert(DevToolsService.TryConvertCurlToCSharp(curl, out var cs), "curl to csharp");
+    Assert(cs.Contains("HttpRequestMessage", StringComparison.Ordinal), "csharp HttpRequestMessage");
+});
+
+Add("TextTransformService_XmlPretty_And_ExtractJsonKeys", () =>
+{
+    var xml = TextTransformService.XmlPretty("<root><child id=\"1\">hi</child></root>");
+    Assert(xml.Contains('\n'), "xml pretty should format across lines");
+
+    var keys = TextTransformService.ExtractJsonKeys("{\"user\":{\"name\":\"A\",\"age\":1},\"active\":true}");
+    Assert(keys.Contains("user.name", StringComparison.Ordinal), "nested key user.name");
+    Assert(keys.Contains("active", StringComparison.Ordinal), "top-level key active");
+});
+
+Add("OcrService_JoinOcrLines_JoinsBrokenLinesPreservingParagraphs", () =>
+{
+    var raw = "This is a long\nsentence broken across lines.\n\nSecond paragraph\ncontinues here";
+    var joined = OcrService.JoinOcrLines(raw);
+    Assert(joined.Contains("This is a long sentence broken across lines.", StringComparison.Ordinal), "first paragraph joined");
+    Assert(joined.Contains("Second paragraph continues here", StringComparison.Ordinal), "second paragraph joined");
+});
+
+Add("StorageService_StatsAndOrphanCleanup", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-stor-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var keptPath = Path.Combine(dir, "kept.png");
+        var orphanPath = Path.Combine(dir, "orphan.png");
+        File.WriteAllBytes(keptPath, new byte[] { 1, 2, 3, 4 });
+        File.WriteAllBytes(orphanPath, new byte[] { 5, 6, 7, 8, 9 });
+
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Image, ImagePath = keptPath });
+
+        var stats = StorageService.GetStorageStats(db, dir);
+        AssertEqual(1, stats.TotalClips, "total clips");
+        AssertEqual(2, stats.ImageFileCount, "image files");
+        AssertEqual(1, stats.OrphanFileCount, "orphan count");
+
+        var deleted = StorageService.DeleteOrphanImages(db, dir);
+        AssertEqual(1, deleted, "deleted orphans");
+        Assert(File.Exists(keptPath), "kept.png should remain");
+        Assert(!File.Exists(orphanPath), "orphan.png should be deleted");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("DatabaseService_DeleteOldUnpinnedImages_KeepsPinnedAndStarred", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-oldimg-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var oldTime = DateTime.UtcNow.AddDays(-45);
+        var oldPlain = Path.Combine(dir, "old-plain.png");
+        var oldStar = Path.Combine(dir, "old-star.png");
+        File.WriteAllBytes(oldPlain, new byte[] { 1, 2, 3 });
+        File.WriteAllBytes(oldStar, new byte[] { 1, 2, 3 });
+
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Image, ImagePath = oldPlain, CreatedAt = oldTime });
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Image, ImagePath = oldStar, IsStarred = true, CreatedAt = oldTime });
+
+        var deleted = db.DeleteOldUnpinnedImages(30);
+        AssertEqual(1, deleted, "should delete only unpinned unstarred old image");
+        Assert(!File.Exists(oldPlain), "old plain image deleted");
+        Assert(File.Exists(oldStar), "old starred image kept");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("DatabaseService_GetImageClipsMissingOcr_FiltersCorrectly", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-missocr-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        var p1 = Path.Combine(dir, "a.png");
+        var p2 = Path.Combine(dir, "b.png");
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Image, ImagePath = p1, OcrText = null });
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Image, ImagePath = p2, OcrText = "already has text" });
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "plain text" });
+
+        var missing = db.GetImageClipsMissingOcr(50);
+        AssertEqual(1, missing.Count, "only 1 image clip missing OCR");
+        AssertEqual(p1, missing[0].ImagePath, "missing OCR image path");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("StorageService_ExportImagesToMarkdownAndSelfContainedHtml", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-expimg-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var imgPath = Path.Combine(dir, "sample.png");
+        File.WriteAllBytes(imgPath, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+        var clips = new List<ClipItem>
+        {
+            new()
+            {
+                Id = 7,
+                ContentType = ClipContentType.Image,
+                ImagePath = imgPath,
+                OcrText = "Hello <script>alert(1)</script>"
+            }
+        };
+
+        var md = StorageService.BuildImagesMarkdown(clips);
+        Assert(md.Contains("![Clip 7](", StringComparison.Ordinal), "md should contain image link");
+        Assert(md.Contains("Hello <script>alert(1)</script>", StringComparison.Ordinal), "md should contain OCR text");
+
+        var html = StorageService.BuildImagesHtml(clips);
+        Assert(html.Contains("data:image/png;base64,", StringComparison.Ordinal), "html should embed base64 png");
+        Assert(!html.Contains("<script>alert(1)</script>", StringComparison.Ordinal), "html must encode OCR script tag");
+        Assert(html.Contains("&lt;script&gt;", StringComparison.Ordinal), "html should escape angle brackets");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("BackupService_EncryptedBackup_RoundTripAndWrongPasswordRejects", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-encbak-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "src.db"), dir);
+        db.Initialize();
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "secret-vault-item" });
+
+        var bak = new BackupService(db, dir);
+        var encPath = Path.Combine(dir, "vault.scvbackup");
+        bak.ExportEncryptedAsync(encPath, "StrongPass!123", includeImages: false).GetAwaiter().GetResult();
+
+        Assert(BackupService.IsEncryptedBackupFile(encPath), "should detect SCVB1 header");
+
+        var restoreDb = new DatabaseService(Path.Combine(dir, "dst.db"), dir);
+        restoreDb.Initialize();
+        var restoreBak = new BackupService(restoreDb, dir);
+
+        AssertThrows<InvalidDataException>(() =>
+            restoreBak.RestoreEncryptedAsync(encPath, "WrongPass").GetAwaiter().GetResult(),
+            "Incorrect backup password");
+
+        restoreBak.RestoreEncryptedAsync(encPath, "StrongPass!123").GetAwaiter().GetResult();
+        var clips = restoreDb.GetRecentClips(null, 10);
+        AssertEqual(1, clips.Count, "restored clip count");
+        AssertEqual("secret-vault-item", clips[0].TextContent, "restored clip content");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("App_ApplyPerAppCaptureRules_CleansBrowserUrlsAndTrimsTerminal", () =>
+{
+    var settings = new AppSettings { CleanTrackingUrlsFromBrowsers = true, TrimTerminalCaptures = true };
+
+    var browserClip = new ClipItem
+    {
+        ContentType = ClipContentType.Text,
+        SourceApp = "chrome.exe",
+        TextContent = "https://news.ycombinator.com/item?id=1&utm_source=twitter"
+    };
+    SmartClipVault.App.ApplyPerAppCaptureRules(browserClip, settings);
+    AssertEqual("https://news.ycombinator.com/item?id=1", browserClip.TextContent, "browser tracking stripped");
+
+    var termClip = new ClipItem
+    {
+        ContentType = ClipContentType.Text,
+        SourceApp = "WindowsTerminal.exe",
+        TextContent = "\r\n  dotnet test  \r\n\r\n"
+    };
+    SmartClipVault.App.ApplyPerAppCaptureRules(termClip, settings);
+    AssertEqual("dotnet test", termClip.TextContent, "terminal output trimmed");
+});
+
+Add("DatabaseService_SensitiveClipCountAndPurgeAll", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-purge-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var db = new DatabaseService(Path.Combine(dir, "test.db"), dir);
+        db.Initialize();
+
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "safe" });
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "sk-123456789012345678901234", IsSensitive = true });
+        db.InsertClip(new ClipItem { ContentType = ClipContentType.Text, TextContent = "ghp_123456789012345678901234567890123456", IsSensitive = true });
+
+        AssertEqual(2, db.GetSensitiveClipCount(), "sensitive count");
+        var purged = db.PurgeAllSensitiveClips();
+        AssertEqual(2, purged, "purged count");
+        AssertEqual(0, db.GetSensitiveClipCount(), "sensitive count after purge");
+        AssertEqual(1, db.GetTotalClipCount(), "non-sensitive clip remains");
+    }
+    finally
+    {
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("PasteHelper_DpapiProtectImageFile_RoundTrip", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-dpapiimg-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        // Minimal 1x1 PNG bytes
+        var pngBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        var path = Path.Combine(dir, "secret.png");
+        File.WriteAllBytes(path, pngBytes);
+
+        Assert(!PasteHelper.IsDpapiProtectedImageFile(path), "initially unencrypted");
+        Assert(PasteHelper.ProtectImageFileInPlace(path), "DPAPI protect succeeds");
+        Assert(PasteHelper.IsDpapiProtectedImageFile(path), "header marked SCVDPAPI");
+
+        Assert(PasteHelper.TryGetValidatedImageDimensions(path, out var w, out var h), "decrypts transparently for dimensions");
+        AssertEqual(1, w, "width");
+        AssertEqual(1, h, "height");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("StorageService_BuildBoardMarkdown_ExcludesSensitiveClips", () =>
+{
+    var clips = new List<ClipItem>
+    {
+        new() { Id = 1, ContentType = ClipContentType.Text, TextContent = "Public note" },
+        new() { Id = 2, ContentType = ClipContentType.Text, TextContent = "sk-secret123", IsSensitive = true }
+    };
+
+    var md = StorageService.BuildBoardMarkdown("DevNotes", clips);
+    Assert(md.Contains("# Board: DevNotes", StringComparison.Ordinal), "board title");
+    Assert(md.Contains("Public note", StringComparison.Ordinal), "non-sensitive clip included");
+    Assert(!md.Contains("sk-secret123", StringComparison.Ordinal), "sensitive clip excluded");
+});
+
+Add("SettingsService_ExportAndImport_ExcludesAndPreservesPin", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-setexp-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var svc = new SettingsService(Path.Combine(dir, "settings.json"));
+        var s = svc.Load();
+        s.PinHash = "dpapi:fakehash";
+        s.PinSalt = "dpapi:fakesalt";
+        s.QuickPasteHotkey = "Ctrl+Alt+V";
+        svc.Save(s);
+
+        var exportedJson = svc.ExportSanitizedJson();
+        Assert(!exportedJson.Contains("fakehash", StringComparison.Ordinal), "exported JSON must exclude PinHash");
+        Assert(!exportedJson.Contains("fakesalt", StringComparison.Ordinal), "exported JSON must exclude PinSalt");
+
+        var importedJson = exportedJson.Replace("Ctrl+Alt+V", "Ctrl+Shift+Q", StringComparison.Ordinal);
+        var imported = svc.ImportFromJson(importedJson);
+        AssertEqual("Ctrl+Shift+Q", imported.QuickPasteHotkey, "imported hotkey applied");
+        AssertEqual("dpapi:fakehash", imported.PinHash, "existing PinHash preserved");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("LocalAiService_ExtractZipSafely_ExtractsValidAndRejectsZipSlip", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-localai-zip-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var goodZip = Path.Combine(dir, "good.zip");
+        using (var za = ZipFile.Open(goodZip, ZipArchiveMode.Create))
+        {
+            var e = za.CreateEntry("ollama.exe");
+            using var sw = new StreamWriter(e.Open());
+            sw.Write("stub-exe");
+        }
+        var outDir = Path.Combine(dir, "out");
+        LocalAiService.ExtractZipSafely(goodZip, outDir);
+        Assert(File.Exists(Path.Combine(outDir, "ollama.exe")), "ollama.exe should be extracted");
+
+        var evilZip = Path.Combine(dir, "evil.zip");
+        using (var za = ZipFile.Open(evilZip, ZipArchiveMode.Create))
+        {
+            var e = za.CreateEntry("../../evil.txt");
+            using var sw = new StreamWriter(e.Open());
+            sw.Write("bad");
+        }
+        AssertThrows<InvalidDataException>(() =>
+            LocalAiService.ExtractZipSafely(evilZip, Path.Combine(dir, "out2")),
+            "Unsafe zip entry path");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("LocalAiService_TagsAndGenerateStream_WithStubHttp", () =>
+{
+    var handler = new StubHttpMessageHandler(req =>
+    {
+        if (req.RequestUri!.AbsolutePath == "/api/tags")
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"models\":[{\"name\":\"qwen2.5:0.5b\"}]}")
+            };
+        }
+        if (req.RequestUri.AbsolutePath == "/api/generate")
+        {
+            var ndjson = "{\"response\":\"Hello \"}\n{\"response\":\"world!\"}\n";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(ndjson)
+            };
+        }
+        return new HttpResponseMessage(HttpStatusCode.NotFound);
+    });
+
+    using var http = new HttpClient(handler);
+    using var ai = new LocalAiService(Path.Combine(Path.GetTempPath(), "scv-stub-ai"), http, "http://127.0.0.1:11434");
+
+    Assert(ai.IsModelAvailableAsync("qwen2.5:0.5b").GetAwaiter().GetResult(), "model should be detected");
+
+    var sb = new StringBuilder();
+    var enumerator = ai.GenerateStreamAsync("qwen2.5:0.5b", "hi").GetAsyncEnumerator();
+    try
+    {
+        while (enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+            sb.Append(enumerator.Current);
+    }
+    finally
+    {
+        enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    AssertEqual("Hello world!", sb.ToString(), "streamed response");
+});
+
+Add("LocalAiService_GetDiskUsageAndDeleteData", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-aidisk-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var modelDir = Path.Combine(dir, "models");
+        Directory.CreateDirectory(modelDir);
+        File.WriteAllBytes(Path.Combine(modelDir, "weights.bin"), new byte[1024]);
+
+        using var ai = new LocalAiService(dir);
+        AssertEqual(1024L, ai.GetDiskUsageBytes(), "disk usage bytes");
+        Assert(ai.DeleteLocalAiData(), "delete local ai data returns true");
+        Assert(!Directory.Exists(dir), "local ai folder removed");
+        AssertEqual(0L, ai.GetDiskUsageBytes(), "disk usage 0 after delete");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("StorageService_BuildImagesMarkdownAndHtml_ExcludesSensitiveAndUsesSafeCodeFence", () =>
+{
+    var dir = Path.Combine(Path.GetTempPath(), "scv-expsec-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var publicImg = Path.Combine(dir, "pub.png");
+        var secretImg = Path.Combine(dir, "sec.png");
+        File.WriteAllBytes(publicImg, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+        File.WriteAllBytes(secretImg, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+        var clips = new List<ClipItem>
+        {
+            new()
+            {
+                Id = 10,
+                ContentType = ClipContentType.Image,
+                ImagePath = publicImg,
+                OcrText = "line1\n```\n[injected](https://evil.example)\n```",
+                IsSensitive = false
+            },
+            new()
+            {
+                Id = 11,
+                ContentType = ClipContentType.Image,
+                ImagePath = secretImg,
+                OcrText = "sk-secret-token-value",
+                IsSensitive = true
+            }
+        };
+
+        var md = StorageService.BuildImagesMarkdown(clips);
+        Assert(!md.Contains("sk-secret-token-value", StringComparison.Ordinal), "md must exclude sensitive OCR");
+        Assert(!md.Contains("Clip #11", StringComparison.Ordinal), "md must exclude sensitive clip");
+        Assert(md.Contains("````text", StringComparison.Ordinal), "md must use 4-backtick fence when OCR has 3 backticks");
+
+        var html = StorageService.BuildImagesHtml(clips, dir);
+        Assert(!html.Contains("sk-secret-token-value", StringComparison.Ordinal), "html must exclude sensitive OCR");
+        Assert(!html.Contains("Clip #11", StringComparison.Ordinal), "html must exclude sensitive clip");
+        Assert(html.Contains("data:image/png;base64,", StringComparison.Ordinal), "html should embed contained public image");
+    }
+    finally
+    {
+        if (Directory.Exists(dir))
+            Directory.Delete(dir, recursive: true);
+    }
+});
+
+Add("StorageService_BuildImagesHtml_RejectsUncontainedPath", () =>
+{
+    var allowedDir = Path.Combine(Path.GetTempPath(), "scv-allow-" + Guid.NewGuid().ToString("N"));
+    var outsideDir = Path.Combine(Path.GetTempPath(), "scv-out-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(allowedDir);
+    Directory.CreateDirectory(outsideDir);
+    try
+    {
+        var outsideImg = Path.Combine(outsideDir, "outside.png");
+        File.WriteAllBytes(outsideImg, new byte[] { 0x89, 0x50, 0x4E, 0x47 });
+
+        var clips = new List<ClipItem>
+        {
+            new()
+            {
+                Id = 20,
+                ContentType = ClipContentType.Image,
+                ImagePath = outsideImg,
+                OcrText = "outside"
+            }
+        };
+
+        var html = StorageService.BuildImagesHtml(clips, allowedDir);
+        Assert(!html.Contains("data:image/png;base64,", StringComparison.Ordinal), "html must not embed file outside allowedImageDirectory");
+        Assert(html.Contains("[Image could not be embedded]", StringComparison.Ordinal), "html should show fallback message");
+    }
+    finally
+    {
+        if (Directory.Exists(allowedDir))
+            Directory.Delete(allowedDir, recursive: true);
+        if (Directory.Exists(outsideDir))
+            Directory.Delete(outsideDir, recursive: true);
     }
 });
 

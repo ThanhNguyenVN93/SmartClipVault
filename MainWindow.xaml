@@ -114,6 +114,12 @@
         <Border Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="3"
                 Background="#252526" Padding="8,5" BorderBrush="#3A3A3A" BorderThickness="0,0,0,1">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="IncognitoButton" Content="🕶 Incognito" Style="{StaticResource DarkButton}"
+                        ToolTip="Pause clipboard capture for 15 minutes" Margin="0,0,6,0" Click="OnIncognitoClick"/>
+                <Button x:Name="OcrSnipButton" Content="{DynamicResource Btn_OcrSnip}" Style="{StaticResource DarkButton}"
+                        ToolTip="{DynamicResource Tip_OcrSnip}" Margin="0,0,6,0" Click="OnOcrSnipClick"/>
+                <Button x:Name="DedupeButton" Content="{DynamicResource Btn_Dedupe}" Style="{StaticResource DarkButton}"
+                        ToolTip="{DynamicResource Tip_Dedupe}" Margin="0,0,6,0" Click="OnDeduplicateHistoryClick"/>
                 <Button x:Name="AlwaysOnTopButton" Content="Pin Top" Style="{StaticResource DarkButton}"
                         ToolTip="Always on Top" Margin="0,0,6,0" Click="OnAlwaysOnTopClick"/>
                 <Button x:Name="PanelModeButton" Content="Panels: Both" Style="{StaticResource DarkButton}"
@@ -132,7 +138,10 @@
                         Margin="0,0,2,0" Click="OnLangEnClick"/>
                 <Button Content="{DynamicResource Btn_LangVI}" Style="{StaticResource DarkButton}"
                         ToolTip="{DynamicResource Tip_LangVI}"
-                        Click="OnLangViClick"/>
+                        Margin="0,0,6,0" Click="OnLangViClick"/>
+                <Button Content="?" Style="{StaticResource DarkButton}"
+                        ToolTip="Shortcuts &amp; Syntax Cheat Sheet (F1)"
+                        FontWeight="Bold" Click="OnCheatSheetClick"/>
             </StackPanel>
         </Border>
 
@@ -189,6 +198,24 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
+                <Border x:Name="WelcomeCard" Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Center"
+                        MaxWidth="380" Background="#252526" BorderBrush="#0E639C" BorderThickness="1"
+                        CornerRadius="6" Padding="18" Panel.ZIndex="5" Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock Text="Welcome to SmartClipVault" FontSize="16" FontWeight="SemiBold" Foreground="#9CDCFE" Margin="0,0,0,6"/>
+                        <TextBlock Text="Copy any text or screenshot to start building your private local vault." TextWrapping="Wrap" Foreground="#CCCCCC" Margin="0,0,0,10"/>
+                        <TextBlock FontFamily="Consolas" FontSize="11" Foreground="#D4D4D4" Margin="0,0,0,12">
+• Ctrl+Shift+V : QuickPaste
+• Ctrl+Shift+P : Prompt Palette
+• Ctrl+Shift+O : 3-in-1 Screen Snip
+• F1           : Shortcuts &amp; Syntax
+                        </TextBlock>
+                        <StackPanel Orientation="Horizontal">
+                            <Button Content="Open Cheat Sheet (F1)" Style="{StaticResource DarkButton}" Margin="0,0,8,0" Click="OnCheatSheetClick"/>
+                            <Button Content="Dismiss" Style="{StaticResource DarkButton}" Click="OnDismissWelcomeClick"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
                 <ListBox x:Name="ClipListBox" Grid.Column="0"
                          SelectionMode="Extended"
                          Background="Transparent"
@@ -217,12 +244,35 @@
                             <MenuItem Header="{DynamicResource Transform_UrlDecode}" Click="OnTransformClick" Tag="UrlDecode"/>
                             <Separator/>
                             <MenuItem Header="{DynamicResource Transform_TrimDedupe}" Click="OnTransformClick" Tag="TrimDedupe"/>
+                            <Separator/>
+                            <MenuItem Header="TSV → Markdown Table" Click="OnTransformClick" Tag="TsvToMarkdown"/>
+                            <MenuItem Header="Lines → JSON Array" Click="OnTransformClick" Tag="LinesToJsonArray"/>
+                            <MenuItem Header="Lines → SQL IN (...)" Click="OnTransformClick" Tag="LinesToSqlIn"/>
+                            <Separator/>
+                            <MenuItem Header="XML Pretty" Click="OnTransformClick" Tag="XmlPretty"/>
+                            <MenuItem Header="Extract JSON Keys" Click="OnTransformClick" Tag="ExtractJsonKeys"/>
+                            <Separator/>
+                            <MenuItem Header="Copy SHA-256" Click="OnTransformClick" Tag="HashSha256"/>
+                            <MenuItem Header="Copy MD5" Click="OnTransformClick" Tag="HashMd5"/>
                         </MenuItem>
                         <MenuItem x:Name="CtxEditText" Header="{DynamicResource Menu_EditText}" Click="OnEditClipTextClick"/>
                         <MenuItem x:Name="CtxPasteAsPlain" Header="{DynamicResource Menu_PasteAsPlainText}" Click="OnPasteAsPlainTextClick"/>
+                        <MenuItem x:Name="CtxAskLocalAi" Header="Ask Local AI">
+                            <MenuItem Header="Summarize" Click="OnContextAskLocalAiClick" Tag="Summarize"/>
+                            <MenuItem Header="Translate to Vietnamese" Click="OnContextAskLocalAiClick" Tag="TranslateVi"/>
+                            <MenuItem Header="Explain Code / Error" Click="OnContextAskLocalAiClick" Tag="Explain"/>
+                            <MenuItem Header="Fix Grammar &amp; Clarity" Click="OnContextAskLocalAiClick" Tag="FixGrammar"/>
+                        </MenuItem>
                         <MenuItem x:Name="CtxOpenUrl" Header="{DynamicResource Menu_OpenUrl}" Click="OnOpenUrlClick" Visibility="Collapsed"/>
                         <MenuItem x:Name="CtxFormatJson" Header="{DynamicResource Menu_FormatJson}" Click="OnFormatJsonClick" Visibility="Collapsed"/>
                         <MenuItem x:Name="CtxShowQr" Header="Show QR Code" Click="OnShowQrCodeClick"/>
+                        <MenuItem x:Name="CtxPinStickyNote" Header="{DynamicResource Menu_PinStickyNote}" Click="OnPinStickyNoteClick"/>
+                        <MenuItem x:Name="CtxExportImageOcr" Header="Export Image + OCR (.md / .html)…" Click="OnExportImageOcrClick"/>
+                        <Separator/>
+                        <MenuItem x:Name="CtxCompareClips" Header="{DynamicResource Menu_CompareClips}" Click="OnCompareClipsClick"/>
+                        <MenuItem x:Name="CtxMergeClips" Header="{DynamicResource Menu_MergeClips}" Click="OnMergeClipsClick"/>
+                        <MenuItem Header="{DynamicResource Menu_DedupeHistory}" Click="OnDeduplicateHistoryClick"/>
+                        <MenuItem Header="{DynamicResource Menu_FindSimilar}" Click="OnFindSimilarClipsClick"/>
                         <Separator/>
                         <MenuItem Header="Multi Select (Alt+S)" Click="OnMultiSelectClick"/>
                         <MenuItem Header="Deselect All (Alt+D)" Click="OnDeselectAllClick"/>
@@ -307,18 +357,72 @@
                         BorderBrush="#3A3A3A" BorderThickness="1,0,0,0" Padding="10,8" Visibility="Collapsed">
                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                         <StackPanel>
-                            <StackPanel x:Name="PreviewActionBar" Orientation="Horizontal" Margin="0,0,0,6">
+                            <WrapPanel x:Name="PreviewActionBar" Orientation="Horizontal" Margin="0,0,0,6">
                                 <Button x:Name="OpenUrlButton" Content="{DynamicResource Action_OpenUrl}"
                                         Style="{StaticResource DarkButton}"
-                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,0"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
                                         Visibility="Collapsed" Click="OnOpenUrlClick"/>
+                                <Button x:Name="CleanUrlButton" Content="Clean URL"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCleanUrlClick"/>
                                 <Button x:Name="FormatJsonButton" Content="{DynamicResource Action_FormatJson}"
                                         Style="{StaticResource DarkButton}"
-                                        FontSize="{DynamicResource FontSize11}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
                                         Visibility="Collapsed" Click="OnFormatJsonClick"/>
-                            </StackPanel>
+                                <Button x:Name="DecodeJwtButton" Content="Decode JWT"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnDecodeJwtClick"/>
+                                <Button x:Name="CopyIsoTimeButton" Content="Copy ISO-8601"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCopyIsoTimeClick"/>
+                                <Button x:Name="OpenPathButton" Content="Open Path"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnOpenPathClick"/>
+                                <Button x:Name="CopyWslPathButton" Content="WSL Path"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCopyWslPathClick"/>
+                                <Button x:Name="CopyColorAltButton" Content="RGB / HSL"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCopyColorAltClick"/>
+                                <Button x:Name="CurlToFetchButton" Content="cURL → fetch"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCurlToFetchClick"/>
+                                <Button x:Name="CurlToCSharpButton" Content="cURL → C#"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCurlToCSharpClick"/>
+                                <Button x:Name="CopyOcrButton" Content="Copy OCR"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCopyOcrClick"/>
+                                <Button x:Name="JoinOcrButton" Content="OCR (Join)"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnJoinOcrClick"/>
+                                <Button x:Name="InspectImageButton" Content="Zoom / Redact"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnInspectImageClick"/>
+                                <Button x:Name="CopyJpegButton" Content="Copy JPEG"
+                                        Style="{StaticResource DarkButton}"
+                                        FontSize="{DynamicResource FontSize11}" Margin="0,0,4,4"
+                                        Visibility="Collapsed" Click="OnCopyJpegClick"/>
+                            </WrapPanel>
+                            <Border x:Name="DevInfoBanner" Background="#1E2D3D" BorderBrush="#0E639C" BorderThickness="1"
+                                    CornerRadius="3" Padding="6,4" Margin="0,0,0,6" Visibility="Collapsed">
+                                <TextBlock x:Name="DevInfoText" Foreground="#9CDCFE" FontSize="11" TextWrapping="Wrap"/>
+                            </Border>
                             <Image x:Name="PreviewPaneImage" MaxHeight="260" Stretch="Uniform"
                                    RenderOptions.BitmapScalingMode="HighQuality"
+                                   Cursor="Hand"
+                                   MouseLeftButtonDown="OnPreviewImageMouseDown"
                                    Margin="0,0,0,8" Visibility="Collapsed"/>
                             <TextBox x:Name="PreviewPaneText" IsReadOnly="True" TextWrapping="Wrap"
                                      VerticalScrollBarVisibility="Auto"
@@ -332,6 +436,16 @@
         </DockPanel>
 
         <GridSplitter Grid.Row="1" Grid.Column="1" Width="4" Background="#3A3A3A" HorizontalAlignment="Stretch"/>
+
+        <Grid x:Name="PrivacyOverlay" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3"
+              Background="#F21E1E1E" Visibility="Collapsed" Panel.ZIndex="90"
+              MouseLeftButtonDown="OnPrivacyOverlayClick">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                <TextBlock Text="👁" FontSize="34" HorizontalAlignment="Center" Foreground="#9CDCFE" Margin="0,0,0,8"/>
+                <TextBlock Text="Privacy Screen Active" FontSize="16" FontWeight="SemiBold" Foreground="#D4D4D4" HorizontalAlignment="Center"/>
+                <TextBlock Text="Click or focus window to reveal clips" FontSize="12" Foreground="#808080" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+            </StackPanel>
+        </Grid>
 
         <!-- Lock Screen Overlay -->
         <Grid x:Name="LockOverlay" Grid.Row="0" Grid.RowSpan="2" Grid.Column="0" Grid.ColumnSpan="3"
@@ -371,6 +485,12 @@
                                VerticalAlignment="Center" Margin="0,0,8,0"/>
                     <Button DockPanel.Dock="Right" Content="{DynamicResource Main_NewBoard}" Style="{StaticResource DarkButton}"
                             FontSize="{DynamicResource FontSize10}" Click="OnCreateBoardClick"/>
+                    <Button DockPanel.Dock="Right" Content="{DynamicResource Btn_RunBoard}" Style="{StaticResource DarkButton}"
+                            ToolTip="{DynamicResource Tip_RunBoard}" Margin="0,0,4,0"
+                            FontSize="{DynamicResource FontSize10}" Click="OnRunBoardPlaybookClick"/>
+                    <Button DockPanel.Dock="Right" Content="📤" Style="{StaticResource DarkButton}"
+                            ToolTip="Export selected board to Markdown (.md)" Margin="0,0,4,0"
+                            FontSize="{DynamicResource FontSize10}" Click="OnExportBoardMarkdownClick"/>
                 </DockPanel>
             </Border>
             <ListBox x:Name="BoardListBox"
@@ -420,12 +540,64 @@
                 <TextBlock Text="{DynamicResource Main_AITemplates}" Foreground="#808080" FontSize="{DynamicResource FontSize11}"/>
             </Border>
             <DockPanel DockPanel.Dock="Bottom" Margin="6">
-                <Button DockPanel.Dock="Bottom" Content="{DynamicResource Main_RunTemplate}" Style="{StaticResource DarkButton}"
-                        Margin="0,4,0,0" Click="OnRunTemplateClick"/>
-                <TextBox x:Name="TemplateBox" Style="{StaticResource DarkTextBox}"
-                         AcceptsReturn="True" TextWrapping="Wrap"
-                         Height="80" VerticalScrollBarVisibility="Auto"
-                         Text="Summarize: {{clip}}"/>
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                    <TextBlock Text="{DynamicResource Main_TemplatePresets}" VerticalAlignment="Center" Foreground="#9A9A9A" FontSize="{DynamicResource FontSize11}" Margin="0,0,6,0"/>
+                    <Button DockPanel.Dock="Right" Content="📋" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0"
+                            ToolTip="{DynamicResource Main_PromptManagerTip}" Click="OnPromptManagerClick"/>
+                    <Button DockPanel.Dock="Right" Content="📥" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0"
+                            ToolTip="{DynamicResource Main_ImportPromptsTip}" Click="OnImportPromptsClick"/>
+                    <Button DockPanel.Dock="Right" Content="📤" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0"
+                            ToolTip="{DynamicResource Main_ExportPromptsTip}" Click="OnExportPromptsClick"/>
+                    <Button x:Name="PinPromptButton" DockPanel.Dock="Right" Content="📌" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0" Visibility="Collapsed"
+                            ToolTip="{DynamicResource Main_PinPromptTip}" Click="OnTogglePinSavedPromptClick"/>
+                    <Button x:Name="PromptHistoryButton" DockPanel.Dock="Right" Content="🕒" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0" Visibility="Collapsed"
+                            ToolTip="{DynamicResource Main_PromptHistoryTip}" Click="OnPromptHistoryClick"/>
+                    <Button x:Name="DeletePromptButton" DockPanel.Dock="Right" Content="🗑" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0" Visibility="Collapsed"
+                            ToolTip="{DynamicResource Main_DeletePromptTip}" Click="OnDeleteSavedPromptClick"/>
+                    <Button DockPanel.Dock="Right" Content="💾" Style="{StaticResource DarkButton}"
+                            Padding="6,2" Margin="4,0,0,0"
+                            ToolTip="{DynamicResource Main_SavePromptTip}" Click="OnSavePromptClick"/>
+                    <ComboBox x:Name="TemplatePresetCombo" FontSize="{DynamicResource FontSize11}" SelectionChanged="OnTemplatePresetChanged"/>
+                </DockPanel>
+                <Grid DockPanel.Dock="Bottom" Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Grid.Column="0" Content="{DynamicResource Main_RunTemplate}" Style="{StaticResource DarkButton}"
+                            Click="OnRunTemplateClick"/>
+                    <Button Grid.Column="1" Content="Ask Local AI" Style="{StaticResource DarkButton}"
+                            Margin="4,0,0,0" Foreground="#9CDCFE"
+                            ToolTip="Run template locally with offline Ollama AI"
+                            Click="OnAskLocalAiClick"/>
+                </Grid>
+                <Grid>
+                    <TextBox x:Name="TemplateBox" Style="{StaticResource DarkTextBox}"
+                             AcceptsReturn="True" TextWrapping="Wrap"
+                             Height="80" VerticalScrollBarVisibility="Auto"
+                             Text="Summarize: {{clip}}"
+                             TextChanged="OnTemplateBoxTextChanged"
+                             PreviewKeyDown="OnTemplateBoxPreviewKeyDown"/>
+                    <Popup x:Name="TemplateAutocompletePopup"
+                           PlacementTarget="{Binding ElementName=TemplateBox}"
+                           Placement="Top"
+                           StaysOpen="False"
+                           AllowsTransparency="True">
+                        <Border Background="#252526" BorderBrush="#0E639C" BorderThickness="1" CornerRadius="3" Padding="2" MaxHeight="180" Width="280">
+                            <ListBox x:Name="TemplateAutocompleteList"
+                                     Background="Transparent" Foreground="#D4D4D4" BorderThickness="0"
+                                     FontFamily="Consolas" FontSize="11"
+                                     MouseDoubleClick="OnAutocompleteDoubleClick"
+                                     PreviewKeyDown="OnAutocompleteListPreviewKeyDown"/>
+                        </Border>
+                    </Popup>
+                </Grid>
             </DockPanel>
         </DockPanel>
     </Grid>

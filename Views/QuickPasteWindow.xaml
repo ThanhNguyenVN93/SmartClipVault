@@ -103,9 +103,13 @@
                         Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
                         Click="OnFilterImagesClick"/>
                 <Button x:Name="FilterPinnedButton" Content="{DynamicResource Filter_Pinned}"
-                        Padding="8,3" FontSize="{DynamicResource FontSize11}"
+                        Margin="0,0,4,0" Padding="8,3" FontSize="{DynamicResource FontSize11}"
                         Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
                         Click="OnFilterPinnedClick"/>
+                <Button x:Name="FilterPromptsButton" Content="{DynamicResource Filter_Prompts}"
+                        Padding="8,3" FontSize="{DynamicResource FontSize11}"
+                        Background="#2D2D30" Foreground="#D4D4D4" BorderThickness="0" Cursor="Hand"
+                        Click="OnFilterPromptsClick"/>
             </StackPanel>
         </Border>
         <TextBlock x:Name="EmptyText"

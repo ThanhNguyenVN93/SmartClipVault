@@ -29,15 +29,26 @@ jobs:
         run: |
           dotnet publish SmartClipVault.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
 
-      - name: Package Zip and SHA256SUMS
+      - name: Package Installer, Zip and SHA256SUMS
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v1.0.0" }
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v1.0.4" }
+          $ver = $tag.TrimStart('v')
           $zipName = "SmartClipVault-$tag-win-x64.zip"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path "publish\SmartClipVault.exe" -DestinationPath "dist\$zipName" -Force
-          $hash = (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $zipName" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DMyAppVersion=$ver" "SmartClipVault.iss"
+          Copy-Item "release\SmartClipVault-Setup-v$ver.exe" "dist\" -Force
+
+          Get-ChildItem dist -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
           Get-ChildItem dist
 
       - name: Create GitHub Release
@@ -45,6 +56,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/SmartClipVault-Setup-v*.exe
             dist/SmartClipVault-*-win-x64.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
