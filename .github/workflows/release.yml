@@ -45,10 +45,11 @@ jobs:
           & $iscc "/DMyAppVersion=$ver" "SmartClipVault.iss"
           Copy-Item "release\SmartClipVault-Setup-v$ver.exe" "dist\" -Force
 
-          Get-ChildItem dist -File | ForEach-Object {
+          $sums = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
-          } | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          }
+          $sums | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
           Get-ChildItem dist
 
       - name: Create GitHub Release
